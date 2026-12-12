@@ -340,16 +340,20 @@ struct GroupCompareSheet: View {
         NavigationStack {
             Group {
                 if isCompact {
-                    #if os(iOS)
-                    TabView {
-                        ForEach(Array(group.items.enumerated()), id: \.element.id) { index, item in
-                            compareCard(item: item, index: index, maxDim: cardMaxDim)
-                                .padding(.horizontal, 16)
-                                .padding(.bottom, 36)
+                    GeometryReader { geo in
+                        let maxW = max(240, geo.size.width - 32)
+                        let maxH = max(180, (geo.size.height - 170) / 2)
+                        ScrollView(.vertical) {
+                            VStack(spacing: 18) {
+                                ForEach(Array(group.items.enumerated()), id: \.element.id) { index, item in
+                                    compareCard(item: item, index: index, maxWidth: maxW, maxHeight: maxH)
+                                }
+                            }
+                            .padding(.horizontal, 16)
+                            .padding(.vertical, 12)
+                            .frame(minWidth: geo.size.width, minHeight: geo.size.height)
                         }
                     }
-                    .tabViewStyle(.page(indexDisplayMode: .always))
-                    #endif
                 } else {
                     GeometryReader { geo in
                         let maxW = group.items.count <= 2
