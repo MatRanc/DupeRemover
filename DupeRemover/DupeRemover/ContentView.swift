@@ -647,17 +647,21 @@ extension ContentView {
     }
 
     private var bottomBar: some View {
-        VStack(spacing: 8) {
+        VStack(spacing: 14) {
             if !vm.groups.isEmpty {
                 HStack {
                     Button("Select all but first") {
                         vm.selectAllButFirstInEveryGroup()
                     }
                     .font(.callout)
+                    .padding(.vertical, 6)
+                    .contentShape(Rectangle())
                     .disabled(vm.isScanning)
                     Spacer()
                     Button("Clear") { vm.clearSelection() }
                         .font(.callout)
+                        .padding(.vertical, 6)
+                        .contentShape(Rectangle())
                         .disabled(vm.selected.isEmpty)
                 }
             }
@@ -669,6 +673,7 @@ extension ContentView {
                     .frame(maxWidth: .infinity)
             }
             .buttonStyle(.borderedProminent)
+            .controlSize(.large)
             .tint(.red)
             .disabled(vm.selected.isEmpty || vm.isScanning)
             .confirmationDialog(
@@ -685,7 +690,7 @@ extension ContentView {
             }
         }
         .padding(.horizontal)
-        .padding(.vertical, 10)
+        .padding(.vertical, 12)
         .background(.bar)
         .opacity(vm.groups.isEmpty ? 0 : 1)
     }
