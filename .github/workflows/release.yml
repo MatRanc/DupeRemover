@@ -43,11 +43,13 @@ jobs:
               -project DupeRemover.xcodeproj -scheme DupeRemover \
               -configuration Release -destination 'generic/platform=macOS' \
               CONFIGURATION_BUILD_DIR="$PWD/build/Release" \
-              CODE_SIGN_STYLE=Manual \
-              CODE_SIGN_IDENTITY="Developer ID Application" \
-              DEVELOPMENT_TEAM="$APPLE_TEAM_ID" \
-              ENABLE_HARDENED_RUNTIME=YES \
-              OTHER_CODE_SIGN_FLAGS="--timestamp"
+              CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY=""
+
+            codesign --force --deep --options runtime --timestamp \
+              --entitlements DupeRemover/DupeRemover-macOS.entitlements \
+              --sign "Developer ID Application" \
+              build/Release/DupeRemover.app
+            codesign --verify --deep --strict --verbose=2 build/Release/DupeRemover.app
           else
             xcodebuild build \
               -project DupeRemover.xcodeproj -scheme DupeRemover \
