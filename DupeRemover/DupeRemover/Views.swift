@@ -59,7 +59,7 @@ struct ItemRow: View {
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
-                    .truncationMode(.middle)
+                    .truncationMode(item.localURL == nil ? .tail : .middle)
             }
 
             Spacer()
@@ -133,7 +133,11 @@ struct ItemRow: View {
     private static let formatter: DateFormatter = {
         let f = DateFormatter()
         f.dateStyle = .medium
+        #if os(iOS)
+        f.timeStyle = .none
+        #else
         f.timeStyle = .short
+        #endif
         return f
     }()
 
@@ -150,7 +154,11 @@ struct ItemRow: View {
     /// files are never decoded just to learn their dimensions.
     private static func subtitle(for item: ScanItem) -> String {
         if let url = item.localURL {
+            #if os(iOS)
+            return url.deletingLastPathComponent().lastPathComponent
+            #else
             return url.deletingLastPathComponent().path
+            #endif
         }
         var parts: [String] = []
         if item.pixelWidth > 0, item.pixelHeight > 0 {
@@ -222,8 +230,18 @@ struct ItemPreview: View {
     // the preview isn't letterboxed. Files report no dimensions, so they land on
     // the square fallback.
     private var previewSize: CGSize {
-        let w = CGFloat(max(item.pixelWidth, 1))
-        let h = CGFloat(max(item.pixelHeight, 1))
+        let w: CGFloat
+        let h: CGFloat
+        if item.pixelWidth > 0, item.pixelHeight > 0 {
+            w = CGFloat(item.pixelWidth)
+            h = CGFloat(item.pixelHeight)
+        } else if let image, image.size.width > 0, image.size.height > 0 {
+            w = image.size.width
+            h = image.size.height
+        } else {
+            w = 1
+            h = 1
+        }
         return w >= h
             ? CGSize(width: maxDim, height: maxDim * h / w)
             : CGSize(width: maxDim * w / h, height: maxDim)

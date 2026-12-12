@@ -31,7 +31,7 @@ struct ContentView: View {
         #if os(iOS)
         NavigationStack {
             content
-                .navigationTitle("Dupe Remover")
+                .navigationTitle("DupeRemover")
                 .inlineNavigationTitle()
                 .toolbar {
                     ToolbarItem(placement: .topBarTrailing) { cacheMenu }
@@ -189,7 +189,7 @@ struct ContentView: View {
     /// Photos Library defaults to Exact + Similar so iCloud-optimised libraries
     /// work on the first click; Local Folder defaults to fast Exact only.
     private func applyDefaultMatchMode(for source: ScanSource) {
-        guard !userTouchedMatchMode else { return }
+        guard !userTouchedMatchMode, !vm.hasScanned else { return }
         vm.matchSimilar = (source == .photosLibrary)
     }
 
@@ -569,10 +569,10 @@ extension ContentView {
     }
 
     private var controls: some View {
-        VStack(spacing: 12) {
+        VStack(spacing: 10) {
             sourcePicker
 
-            HStack {
+            HStack(spacing: 8) {
                 if vm.scanSource == .photosLibrary {
                     Button {
                         showingAlbumPicker = true
@@ -585,10 +585,33 @@ extension ContentView {
                     .transition(.opacity.combined(with: .scale(scale: 0.94)))
                 }
 
-                Spacer()
+                Menu {
+                    Picker("Match mode", selection: matchModeBinding) {
+                        Text("Exact only").tag(false)
+                        Text("Exact + Similar").tag(true)
+                    }
+                } label: {
+                    HStack(spacing: 4) {
+                        Text(vm.matchSimilar ? "Exact + Similar" : "Exact only")
+                            .lineLimit(1)
+                        Image(systemName: "chevron.up.chevron.down")
+                            .font(.caption2)
+                    }
+                }
+                .buttonStyle(.bordered)
+                .disabled(vm.isScanning)
+
+                Button {
+                    showingMatchInfo = true
+                } label: {
+                    Image(systemName: "info.circle")
+                }
+                .buttonStyle(.borderless)
+
+                Spacer(minLength: 4)
 
                 Button(action: startScan) {
-                    Label(vm.scanSource == .folder ? "Choose folder…" : "Scan",
+                    Label(vm.scanSource == .folder ? "Choose…" : "Scan",
                           systemImage: vm.scanSource == .folder ? "folder" : "sparkle.magnifyingglass")
                         .contentTransition(.opacity)
                 }
@@ -597,43 +620,30 @@ extension ContentView {
             }
             .animation(.snappy(duration: 0.22), value: vm.scanSource)
 
-            VStack(spacing: 8) {
+            if vm.matchSimilar {
                 HStack(spacing: 8) {
-                    matchModePicker
-
-                    Button {
-                        showingMatchInfo = true
-                    } label: {
-                        Image(systemName: "info.circle")
-                    }
-                    .buttonStyle(.borderless)
+                    Text("Loose")
+                        .foregroundStyle(.secondary)
+                        .font(.callout)
+                    Slider(value: similarity, in: 60...95, onEditingChanged: { editing in
+                        if !editing { vm.tolerancePercent = vm.tolerancePercent.rounded() }
+                    })
+                    Text("Strict")
+                        .foregroundStyle(.secondary)
+                        .font(.callout)
+                    Text("\(Int(similarity.wrappedValue.rounded()))%")
+                        .monospacedDigit()
+                        .frame(width: 36, alignment: .trailing)
+                        .foregroundStyle(.tertiary)
+                        .font(.caption)
                 }
-
-                if vm.matchSimilar {
-                    HStack(spacing: 8) {
-                        Text("Loose")
-                            .foregroundStyle(.secondary)
-                            .font(.callout)
-                        Slider(value: similarity, in: 60...95, onEditingChanged: { editing in
-                            if !editing { vm.tolerancePercent = vm.tolerancePercent.rounded() }
-                        })
-                        Text("Strict")
-                            .foregroundStyle(.secondary)
-                            .font(.callout)
-                        Text("\(Int(similarity.wrappedValue.rounded()))%")
-                            .monospacedDigit()
-                            .frame(width: 36, alignment: .trailing)
-                            .foregroundStyle(.tertiary)
-                            .font(.caption)
-                    }
-                    .disabled(vm.isScanning)
-                    .transition(.opacity.combined(with: .move(edge: .top)))
-                }
+                .disabled(vm.isScanning)
+                .transition(.opacity.combined(with: .move(edge: .top)))
             }
-            .animation(.snappy(duration: 0.2), value: vm.matchSimilar)
         }
+        .animation(.snappy(duration: 0.2), value: vm.matchSimilar)
         .padding(.horizontal)
-        .padding(.vertical, 12)
+        .padding(.vertical, 10)
     }
 
     private var bottomBar: some View {

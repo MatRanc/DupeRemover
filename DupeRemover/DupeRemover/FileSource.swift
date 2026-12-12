@@ -2,6 +2,11 @@ import Foundation
 import CryptoKit
 import ImageIO
 import QuickLookThumbnailing
+#if os(iOS)
+import UIKit
+#else
+import AppKit
+#endif
 
 nonisolated let imageExtensions: Set<String> = [
     "jpg", "jpeg", "png", "heic", "heif", "tiff", "tif", "gif", "webp", "bmp"
@@ -78,6 +83,18 @@ enum FileSource {
     }
 
     nonisolated static func thumbnail(at url: URL, pointSize: CGFloat, scale: CGFloat) async -> PlatformImage? {
+        // ImageIO decodes directly to the target pixel size in milliseconds and works
+        // reliably across macOS, iOS, and Simulator without waiting on QuickLook's XPC daemon.
+        let maxPixel = pointSize * scale
+        if let cg = await Task.detached(priority: .userInitiated, operation: {
+            cgImage(at: url, maxPixel: maxPixel)
+        }).value {
+            #if os(iOS)
+            return UIImage(cgImage: cg)
+            #else
+            return NSImage(cgImage: cg, size: CGSize(width: cg.width, height: cg.height))
+            #endif
+        }
         let request = QLThumbnailGenerator.Request(
             fileAt: url,
             size: CGSize(width: pointSize, height: pointSize),
