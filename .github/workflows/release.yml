@@ -19,48 +19,42 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Import Developer ID certificate
-        if: ${{ secrets.MACOS_CERT_P12 != '' }}
+      - name: Build macOS app
         env:
           MACOS_CERT_P12: ${{ secrets.MACOS_CERT_P12 }}
           MACOS_CERT_PASSWORD: ${{ secrets.MACOS_CERT_PASSWORD }}
-        run: |
-          KEYCHAIN_PATH="$RUNNER_TEMP/build.keychain-db"
-          KEYCHAIN_PASS="$(uuidgen)"
-          echo "KEYCHAIN_PATH=$KEYCHAIN_PATH" >> "$GITHUB_ENV"
-
-          echo "$MACOS_CERT_P12" | base64 --decode > "$RUNNER_TEMP/cert.p12"
-          security create-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
-          security set-keychain-settings -lut 21600 "$KEYCHAIN_PATH"
-          security unlock-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
-          security import "$RUNNER_TEMP/cert.p12" -P "$MACOS_CERT_PASSWORD" -A -t cert -f pkcs12 -k "$KEYCHAIN_PATH"
-          security set-key-partition-list -S apple-tool:,apple: -k "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
-          security list-keychain -d user -s "$KEYCHAIN_PATH" login.keychain-db
-          rm -f "$RUNNER_TEMP/cert.p12"
-
-      - name: Build (signed with Developer ID)
-        if: ${{ secrets.MACOS_CERT_P12 != '' }}
-        env:
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
         run: |
-          xcodebuild build \
-            -project DupeRemover.xcodeproj -scheme DupeRemover \
-            -configuration Release -destination 'generic/platform=macOS' \
-            CONFIGURATION_BUILD_DIR="$PWD/build/Release" \
-            CODE_SIGN_STYLE=Manual \
-            CODE_SIGN_IDENTITY="Developer ID Application" \
-            DEVELOPMENT_TEAM="$APPLE_TEAM_ID" \
-            ENABLE_HARDENED_RUNTIME=YES \
-            OTHER_CODE_SIGN_FLAGS="--timestamp"
+          if [ -n "$MACOS_CERT_P12" ]; then
+            KEYCHAIN_PATH="$RUNNER_TEMP/build.keychain-db"
+            KEYCHAIN_PASS="$(uuidgen)"
+            echo "KEYCHAIN_PATH=$KEYCHAIN_PATH" >> "$GITHUB_ENV"
 
-      - name: Build (unsigned fallback)
-        if: ${{ secrets.MACOS_CERT_P12 == '' }}
-        run: |
-          xcodebuild build \
-            -project DupeRemover.xcodeproj -scheme DupeRemover \
-            -configuration Release -destination 'generic/platform=macOS' \
-            CONFIGURATION_BUILD_DIR="$PWD/build/Release" \
-            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY=""
+            echo "$MACOS_CERT_P12" | base64 --decode > "$RUNNER_TEMP/cert.p12"
+            security create-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+            security set-keychain-settings -lut 21600 "$KEYCHAIN_PATH"
+            security unlock-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+            security import "$RUNNER_TEMP/cert.p12" -P "$MACOS_CERT_PASSWORD" -A -t cert -f pkcs12 -k "$KEYCHAIN_PATH"
+            security set-key-partition-list -S apple-tool:,apple: -k "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+            security list-keychain -d user -s "$KEYCHAIN_PATH" login.keychain-db
+            rm -f "$RUNNER_TEMP/cert.p12"
+
+            xcodebuild build \
+              -project DupeRemover.xcodeproj -scheme DupeRemover \
+              -configuration Release -destination 'generic/platform=macOS' \
+              CONFIGURATION_BUILD_DIR="$PWD/build/Release" \
+              CODE_SIGN_STYLE=Manual \
+              CODE_SIGN_IDENTITY="Developer ID Application" \
+              DEVELOPMENT_TEAM="$APPLE_TEAM_ID" \
+              ENABLE_HARDENED_RUNTIME=YES \
+              OTHER_CODE_SIGN_FLAGS="--timestamp"
+          else
+            xcodebuild build \
+              -project DupeRemover.xcodeproj -scheme DupeRemover \
+              -configuration Release -destination 'generic/platform=macOS' \
+              CONFIGURATION_BUILD_DIR="$PWD/build/Release" \
+              CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY=""
+          fi
 
       - name: Make DMG
         run: |
@@ -70,20 +64,22 @@ jobs:
           hdiutil create -volname DupeRemover -srcfolder build/dmg -ov -format UDZO build/DupeRemover.dmg
 
       - name: Sign, notarize, and staple DMG
-        if: ${{ secrets.MACOS_CERT_P12 != '' }}
         env:
+          MACOS_CERT_P12: ${{ secrets.MACOS_CERT_P12 }}
           APPLE_ID: ${{ secrets.APPLE_ID }}
           APPLE_APP_PASSWORD: ${{ secrets.APPLE_APP_PASSWORD }}
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
         run: |
-          codesign --force --timestamp --sign "Developer ID Application" build/DupeRemover.dmg
-          xcrun notarytool submit build/DupeRemover.dmg \
-            --apple-id "$APPLE_ID" \
-            --password "$APPLE_APP_PASSWORD" \
-            --team-id "$APPLE_TEAM_ID" \
-            --wait
-          xcrun stapler staple build/DupeRemover.dmg
-          xcrun stapler validate build/DupeRemover.dmg
+          if [ -n "$MACOS_CERT_P12" ]; then
+            codesign --force --timestamp --sign "Developer ID Application" build/DupeRemover.dmg
+            xcrun notarytool submit build/DupeRemover.dmg \
+              --apple-id "$APPLE_ID" \
+              --password "$APPLE_APP_PASSWORD" \
+              --team-id "$APPLE_TEAM_ID" \
+              --wait
+            xcrun stapler staple build/DupeRemover.dmg
+            xcrun stapler validate build/DupeRemover.dmg
+          fi
 
       - name: Clean up keychain
         if: always() && env.KEYCHAIN_PATH != ''
@@ -94,7 +90,7 @@ jobs:
           tag_name: ${{ env.TAG }}
           files: DupeRemover/build/DupeRemover.dmg
 
-      - uses: actions/upload-artifact@v4
+      - uses: upload-artifact@v4
         with:
           name: DupeRemover-dmg
           path: DupeRemover/build/DupeRemover.dmg
