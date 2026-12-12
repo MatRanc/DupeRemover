@@ -47,14 +47,14 @@ extension NSImage {
 /// a deadline, the scan being cancelled — where the first one wins and the rest are
 /// no-ops. Resuming a checked continuation twice traps, so this cannot be left to
 /// "only one of them can really happen".
-nonisolated final class ResumeOnce: @unchecked Sendable {
+nonisolated final class ResumeOnce<Value>: @unchecked Sendable {
     private let lock = NSLock()
-    private var continuation: CheckedContinuation<String?, Never>?
+    private var continuation: CheckedContinuation<Value?, Never>?
     private var finished = false
 
     /// Takes ownership of the continuation. Already finished — Cancel arriving
     /// before the request was even issued — resumes it straight away.
-    func hold(_ continuation: CheckedContinuation<String?, Never>) {
+    func hold(_ continuation: CheckedContinuation<Value?, Never>) {
         lock.lock()
         if finished {
             lock.unlock()
@@ -67,7 +67,7 @@ nonisolated final class ResumeOnce: @unchecked Sendable {
 
     /// True if this call is the one that finished it.
     @discardableResult
-    func finish(_ value: String?) -> Bool {
+    func finish(_ value: Value?) -> Bool {
         lock.lock()
         let waiting = continuation
         let first = !finished
@@ -267,7 +267,7 @@ enum PhotoLibrary {
         options.isNetworkAccessAllowed = false
 
         var hasher = SHA256()
-        let gate = ResumeOnce()
+        let gate = ResumeOnce<String>()
 
         return await withTaskCancellationHandler {
             await withCheckedContinuation { continuation in
@@ -342,7 +342,8 @@ enum PhotoLibrary {
             targetSize: CGSize(width: maxPixel, height: maxPixel),
             contentMode: .aspectFit,
             allowNetwork: false,
-            deliveryMode: .opportunistic
+            deliveryMode: .opportunistic,
+            timeout: 30
         )
         guard let cg = image?.cgImage else { return nil }
         // A print computed from a 100px placeholder isn't comparable with prints from
@@ -404,8 +405,47 @@ enum PhotoLibrary {
             targetSize: CGSize(width: px, height: px),
             contentMode: .aspectFill,
             allowNetwork: true,
-            deliveryMode: .opportunistic
+            deliveryMode: .opportunistic,
+            timeout: 60
         )
+    }
+
+    /// Thread-safe state shared between the Photos callback, the timeout timer,
+    /// and task cancellation in `requestPlatformImage`.
+    nonisolated private final class ImageRequestState: @unchecked Sendable {
+        private let lock = NSLock()
+        private var lastImage: PlatformImage?
+        private var requestID: PHImageRequestID?
+        private var cancelled = false
+
+        func record(_ image: PlatformImage?) -> PlatformImage? {
+            lock.lock(); defer { lock.unlock() }
+            if let image { lastImage = image }
+            return image ?? lastImage
+        }
+
+        var latestImage: PlatformImage? {
+            lock.lock(); defer { lock.unlock() }
+            return lastImage
+        }
+
+        /// Stores the issued request ID, or cancels it immediately if Cancel already arrived.
+        func setRequestID(_ id: PHImageRequestID, manager: PHImageManager) {
+            lock.lock()
+            let alreadyCancelled = cancelled
+            if !alreadyCancelled { requestID = id }
+            lock.unlock()
+            if alreadyCancelled { manager.cancelImageRequest(id) }
+        }
+
+        func cancel(manager: PHImageManager) {
+            lock.lock()
+            cancelled = true
+            let id = requestID
+            requestID = nil
+            lock.unlock()
+            if let id { manager.cancelImageRequest(id) }
+        }
     }
 
     nonisolated private static func requestPlatformImage(
@@ -413,7 +453,8 @@ enum PhotoLibrary {
         targetSize: CGSize,
         contentMode: PHImageContentMode,
         allowNetwork: Bool,
-        deliveryMode: PHImageRequestOptionsDeliveryMode
+        deliveryMode: PHImageRequestOptionsDeliveryMode,
+        timeout: TimeInterval
     ) async -> PlatformImage? {
         let options = PHImageRequestOptions()
         options.isNetworkAccessAllowed = allowNetwork
@@ -423,30 +464,43 @@ enum PhotoLibrary {
         options.isSynchronous = false
 
         let manager = PHImageManager.default()
-        return await withCheckedContinuation { continuation in
-            var resumed = false
-            var lastImage: PlatformImage?
-            manager.requestImage(
-                for: asset,
-                targetSize: targetSize,
-                contentMode: contentMode,
-                options: options
-            ) { image, info in
-                // Opportunistic mode can call back twice (degraded then full); only
-                // resume once, on the final delivery. When the full-quality version
-                // would need a download we've disallowed, that final callback carries
-                // no image — so hand back the best rendition we were actually given
-                // rather than nothing.
-                if let image { lastImage = image }
-                let degraded = (info?[PHImageResultIsDegradedKey] as? Bool) ?? false
-                let cancelled = (info?[PHImageCancelledKey] as? Bool) ?? false
-                let failed = info?[PHImageErrorKey] != nil
-                guard !degraded || cancelled || failed else { return }
-                if !resumed {
-                    resumed = true
-                    continuation.resume(returning: image ?? lastImage)
+        let gate = ResumeOnce<PlatformImage>()
+        let state = ImageRequestState()
+        let assetID = asset.localIdentifier
+
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                gate.hold(continuation)
+                let requestID = manager.requestImage(
+                    for: asset,
+                    targetSize: targetSize,
+                    contentMode: contentMode,
+                    options: options
+                ) { image, info in
+                    // Opportunistic mode can call back twice (degraded then full); only
+                    // resume once, on the final delivery. When the full-quality version
+                    // would need a download we've disallowed, that final callback carries
+                    // no image — so hand back the best rendition we were actually given
+                    // rather than nothing.
+                    let best = state.record(image)
+                    let degraded = (info?[PHImageResultIsDegradedKey] as? Bool) ?? false
+                    let cancelled = (info?[PHImageCancelledKey] as? Bool) ?? false
+                    let failed = info?[PHImageErrorKey] != nil
+                    guard !degraded || cancelled || failed else { return }
+                    gate.finish(best)
+                }
+                state.setRequestID(requestID, manager: manager)
+
+                DispatchQueue.global().asyncAfter(deadline: .now() + timeout) {
+                    state.cancel(manager: manager)
+                    if gate.finish(state.latestImage) {
+                        print("DupeRemover: image request timed out for asset \(assetID)")
+                    }
                 }
             }
+        } onCancel: {
+            state.cancel(manager: manager)
+            gate.finish(nil)
         }
     }
 

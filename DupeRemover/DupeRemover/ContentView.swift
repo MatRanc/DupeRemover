@@ -57,8 +57,10 @@ struct ContentView: View {
             macToolbar
             Divider()
             results
-            Divider()
-            statusBar
+            if !vm.groups.isEmpty {
+                Divider()
+                statusBar
+            }
         }
         .frame(minWidth: 680, minHeight: 560)
         .task {
@@ -96,8 +98,15 @@ struct ContentView: View {
     /// round people expect a percentage to work. The model keeps the number the
     /// comparison actually uses: the distance it will tolerate.
     var similarity: Binding<Double> {
-        Binding(get: { 100 - vm.tolerancePercent },
-                set: { vm.tolerancePercent = 100 - $0 })
+        Binding(
+            get: { 100 - vm.tolerancePercent },
+            set: {
+                let next = 100 - $0
+                if next != vm.tolerancePercent {
+                    vm.tolerancePercent = next
+                }
+            }
+        )
     }
 
     private func showMatchInfoOnFirstLaunch() {
@@ -154,38 +163,64 @@ struct ContentView: View {
 
     // MARK: Results
 
-    @ViewBuilder
     var results: some View {
-        if vm.scanSource == .photosLibrary && !vm.hasFullOrLimitedAccess {
-            PermissionView(status: vm.authStatus) {
-                Task { await vm.requestAccess() }
-            }
-        } else if vm.isScanning {
-            scanProgress
-        } else if vm.groups.isEmpty {
-            VStack(spacing: 10) {
-                Image(systemName: "photo.on.rectangle.angled")
-                    .font(.system(size: 52))
-                    .foregroundStyle(.tertiary)
-                Text(vm.statusText)
-                    .foregroundStyle(.secondary)
-                    .multilineTextAlignment(.center)
-                    .padding(.horizontal, 40)
-                iCloudNote
-                if vm.authStatus == .limited && vm.scanSource == .photosLibrary {
-                    Text("You've granted access to selected photos only. Scans cover just those.")
-                        .font(.caption)
-                        .foregroundStyle(.tertiary)
-                        .multilineTextAlignment(.center)
-                        .padding(.horizontal, 40)
-                    Button("Open Photos settings", action: openPhotoSettings)
-                        .padding(.top, 4)
+        ZStack {
+            if vm.scanSource == .photosLibrary && !vm.hasFullOrLimitedAccess {
+                PermissionView(status: vm.authStatus) {
+                    Task { await vm.requestAccess() }
                 }
+                .transition(.opacity)
+            } else if vm.isScanning {
+                scanProgress
+                    .transition(.opacity)
+            } else if vm.groups.isEmpty {
+                VStack(spacing: 10) {
+                    if vm.lastScanClean && hasScannedCurrentSource {
+                        Image(systemName: "checkmark.circle.fill")
+                            .font(.system(size: 52))
+                            .foregroundStyle(.green)
+                            .symbolEffect(.bounce, value: vm.scanGeneration)
+                        Text("All clear")
+                            .font(.title3.weight(.medium))
+                        Text(vm.statusText)
+                            .foregroundStyle(.secondary)
+                            .multilineTextAlignment(.center)
+                            .padding(.horizontal, 40)
+                    } else {
+                        Image(systemName: "photo.on.rectangle.angled")
+                            .font(.system(size: 52))
+                            .foregroundStyle(.tertiary)
+                        Text(emptyStatePrompt)
+                            .foregroundStyle(.secondary)
+                            .multilineTextAlignment(.center)
+                            .padding(.horizontal, 40)
+                    }
+                    if !hasScannedCurrentSource && vm.scanSource == .photosLibrary {
+                        Text("Identical matching checks originals stored on this \(deviceWord). Turn on Match similar photos to also include iCloud photos using their local previews, without downloading anything.")
+                            .font(.caption)
+                            .foregroundStyle(.tertiary)
+                            .multilineTextAlignment(.center)
+                            .padding(.horizontal, 40)
+                    }
+                    iCloudNote
+                    if vm.authStatus == .limited && vm.scanSource == .photosLibrary {
+                        Text("You've granted access to selected photos only. Scans cover just those.")
+                            .font(.caption)
+                            .foregroundStyle(.tertiary)
+                            .multilineTextAlignment(.center)
+                            .padding(.horizontal, 40)
+                        Button("Open Photos settings", action: openPhotoSettings)
+                            .padding(.top, 4)
+                    }
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .transition(.opacity)
+            } else {
+                groupList
+                    .transition(.opacity)
             }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-        } else {
-            groupList
         }
+        .animation(.easeInOut(duration: 0.18), value: vm.scanSource)
     }
 
     private var groupList: some View {
@@ -225,27 +260,49 @@ struct ContentView: View {
         vm.scanSource == .photosLibrary && vm.skippedCount > 0 && !vm.isScanning
     }
 
+    private var hasScannedCurrentSource: Bool {
+        vm.hasScanned && vm.lastScannedSource == vm.scanSource
+    }
+
+    private var emptyStatePrompt: String {
+        guard !hasScannedCurrentSource else { return vm.statusText }
+        switch vm.scanSource {
+        case .folder:
+            return "Choose a folder to scan."
+        case .photosLibrary:
+            #if os(macOS)
+            return "Click Scan to check your Photos Library."
+            #else
+            return "Tap Scan to check your Photos Library."
+            #endif
+        }
+    }
+
+    private var iCloudCountLabel: String {
+        if vm.lastScannedCount > 0 {
+            return "\(vm.skippedCount) of \(vm.lastScannedCount) photo\(vm.lastScannedCount == 1 ? " is" : "s are") in iCloud only"
+        }
+        return "\(vm.skippedCount) photo\(vm.skippedCount == 1 ? " is" : "s are") in iCloud only"
+    }
+
     @ViewBuilder
     private var iCloudNote: some View {
         if showsICloudNote {
             VStack(spacing: 8) {
-                Label(
-                    "\(vm.skippedCount) photo\(vm.skippedCount == 1 ? " is" : "s are") in iCloud only",
-                    systemImage: "icloud"
-                )
-                .font(.callout)
-                .foregroundStyle(.secondary)
+                Label(iCloudCountLabel, systemImage: "icloud")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
 
                 if vm.matchSimilar {
-                    Text("Their originals aren't on this \(deviceWord), so they couldn't be compared. "
-                         + "Download them in Photos to include them in a scan.")
+                    Text("These photos don't have a large enough preview on this \(deviceWord) yet. "
+                         + "View or download them in Photos to include them in a scan.")
                         .font(.caption)
                         .foregroundStyle(.tertiary)
                         .multilineTextAlignment(.center)
                         .padding(.horizontal, 40)
                 } else {
-                    Text("Match similar can compare these using the downsized copies "
-                         + "already on this \(deviceWord).")
+                    Text("Match similar photos can compare these using the local previews "
+                         + "already on this \(deviceWord), without downloading anything.")
                         .font(.caption)
                         .foregroundStyle(.tertiary)
                         .multilineTextAlignment(.center)
@@ -368,6 +425,7 @@ extension ContentView {
                     }
                     .buttonStyle(.bordered)
                     .disabled(vm.isScanning)
+                    .transition(.opacity.combined(with: .scale(scale: 0.94)))
                 }
 
                 Spacer()
@@ -375,10 +433,12 @@ extension ContentView {
                 Button(action: startScan) {
                     Label(vm.scanSource == .folder ? "Choose folder…" : "Scan",
                           systemImage: vm.scanSource == .folder ? "folder" : "sparkle.magnifyingglass")
+                        .contentTransition(.opacity)
                 }
                 .buttonStyle(.borderedProminent)
                 .disabled(vm.isScanning)
             }
+            .animation(.snappy(duration: 0.22), value: vm.scanSource)
 
             VStack(spacing: 6) {
                 HStack {
@@ -395,16 +455,21 @@ extension ContentView {
                     .buttonStyle(.borderless)
                 }
 
-                HStack(spacing: 10) {
-                    Text("Similarity")
+                HStack(spacing: 8) {
+                    Text("Loose")
                         .foregroundStyle(.secondary)
                         .font(.callout)
-                    Slider(value: similarity, in: 60...95, step: 1)
-                    Text("\(Int(similarity.wrappedValue))%")
+                    Slider(value: similarity, in: 60...95, onEditingChanged: { editing in
+                        if !editing { vm.tolerancePercent = vm.tolerancePercent.rounded() }
+                    })
+                    Text("Strict")
+                        .foregroundStyle(.secondary)
+                        .font(.callout)
+                    Text("\(Int(similarity.wrappedValue.rounded()))%")
                         .monospacedDigit()
-                        .frame(width: 40, alignment: .trailing)
-                        .foregroundStyle(.secondary)
-                        .font(.callout)
+                        .frame(width: 36, alignment: .trailing)
+                        .foregroundStyle(.tertiary)
+                        .font(.caption)
                 }
                 .opacity(vm.matchSimilar ? 1 : 0.4)
                 .disabled(!vm.matchSimilar || vm.isScanning)
@@ -489,12 +554,14 @@ extension ContentView {
                 }
                 .disabled(vm.isScanning)
                 .help("Choose which photos to scan")
+                .transition(.opacity.combined(with: .scale(scale: 0.94)))
             }
 
             Button(action: startScan) {
-                vm.scanSource == .folder
+                (vm.scanSource == .folder
                     ? Label("Choose folder…", systemImage: "folder")
-                    : Label("Scan", systemImage: "sparkle.magnifyingglass")
+                    : Label("Scan", systemImage: "sparkle.magnifyingglass"))
+                    .contentTransition(.opacity)
             }
             .disabled(vm.isScanning
                       || (vm.scanSource == .photosLibrary && !vm.hasFullOrLimitedAccess))
@@ -510,6 +577,7 @@ extension ContentView {
                 .disabled(vm.isScanning)
                 .help("Rescan " + vm.lastScannedFolders.map { $0.lastPathComponent }
                         .joined(separator: ", "))
+                .transition(.opacity.combined(with: .scale(scale: 0.94)))
             }
 
             Spacer(minLength: 8)
@@ -527,6 +595,7 @@ extension ContentView {
             .disabled(vm.selected.isEmpty || vm.isScanning)
             .keyboardShortcut(.delete)
         }
+        .animation(.snappy(duration: 0.22), value: vm.scanSource)
     }
 
     private var matchingRow: some View {
@@ -548,18 +617,23 @@ extension ContentView {
             }
 
             HStack(spacing: 6) {
-                Text("Similarity")
+                Text("Loose")
                     .foregroundStyle(.secondary)
-                Slider(value: similarity, in: 60...95, step: 1)
+                Slider(value: similarity, in: 60...95, onEditingChanged: { editing in
+                    if !editing { vm.tolerancePercent = vm.tolerancePercent.rounded() }
+                })
                     .frame(minWidth: 90, idealWidth: 130, maxWidth: 160)
-                Text("\(Int(similarity.wrappedValue))%")
-                    .monospacedDigit()
-                    .frame(width: 34, alignment: .leading)
+                Text("Strict")
                     .foregroundStyle(.secondary)
+                Text("\(Int(similarity.wrappedValue.rounded()))%")
+                    .monospacedDigit()
+                    .frame(width: 32, alignment: .leading)
+                    .foregroundStyle(.tertiary)
+                    .font(.caption)
             }
             .font(.callout)
             .disabled(!vm.matchSimilar || vm.isScanning)
-            .help("How alike two photos have to look before they're grouped. Higher is stricter; 80% works well for most libraries.")
+            .help("Drag toward Loose to catch more edited or cropped variants, or toward Strict for near-identical matches. 80% works well for most libraries.")
             .layoutPriority(1)
 
             Spacer(minLength: 8)
@@ -580,7 +654,9 @@ extension ContentView {
 
     var statusBar: some View {
         HStack {
-            Text(vm.statusText).foregroundStyle(.secondary).font(.callout)
+            Text(vm.hasScanned ? vm.statusText : emptyStatePrompt)
+                .foregroundStyle(.secondary)
+                .font(.callout)
             Spacer()
         }
         .padding(.horizontal, 12)

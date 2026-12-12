@@ -241,12 +241,24 @@ final class ScanViewModel: ObservableObject {
     @Published var hintText: String?
     @Published var selected: Set<String> = []
     @Published var matchSimilar = false
-    @Published var tolerancePercent: Double = defaultTolerancePercent
+    @Published var tolerancePercent: Double = defaultTolerancePercent {
+        didSet {
+            if persistsPreferences {
+                UserDefaults.standard.set(tolerancePercent, forKey: Self.toleranceDefaultsKey)
+            }
+        }
+    }
     @Published var cacheEntries = 0
     @Published var cacheSize: Int64 = 0
     /// Photos the last scan could not read, almost always iCloud originals that
     /// aren't on this device. Drives the explanation under an empty result.
     @Published private(set) var skippedCount = 0
+    /// Total photos in the last scan, so iCloud-only counts read as a proportion.
+    @Published private(set) var lastScannedCount = 0
+    /// True when the last scan finished with zero duplicates (not cancelled or empty).
+    @Published private(set) var lastScanClean = false
+    /// Incremented whenever a scan finishes cleanly, driving a subtle completion bounce.
+    @Published private(set) var scanGeneration = 0
 
     // Where to scan. Each platform defaults to the source it shipped with.
     #if os(macOS)
@@ -255,6 +267,7 @@ final class ScanViewModel: ObservableObject {
     @Published var scanSource: ScanSource = .photosLibrary
     #endif
     @Published private(set) var hasScanned = false
+    @Published private(set) var lastScannedSource: ScanSource? = nil
     @Published private(set) var lastScannedFolders: [URL] = []
 
     @Published var scope: ScanScope = .entireLibrary
@@ -281,9 +294,18 @@ final class ScanViewModel: ObservableObject {
     /// tests await them), they just aren't cancellable that way.
     private var scanTask: Task<Void, Never>?
 
+    private static let toleranceDefaultsKey = "tolerancePercent"
+    private let persistsPreferences: Bool
+
     /// `cacheDirectory` exists so tests can drive a real scan against a throwaway
     /// cache instead of the one the user's app is using.
     init(cacheDirectory: URL? = nil) {
+        persistsPreferences = (cacheDirectory == nil)
+        if persistsPreferences,
+           UserDefaults.standard.object(forKey: Self.toleranceDefaultsKey) != nil {
+            let saved = UserDefaults.standard.double(forKey: Self.toleranceDefaultsKey)
+            _tolerancePercent = Published(initialValue: min(max(saved, 5), 40))
+        }
         cache = CacheStore(directory: cacheDirectory)
         Task { await refreshCacheStats() }
     }
@@ -331,6 +353,7 @@ final class ScanViewModel: ObservableObject {
     func clearCache() async {
         await cache.clear()
         await refreshCacheStats()
+        lastScanClean = false
         statusText = "Cache cleared."
     }
 
@@ -471,7 +494,10 @@ final class ScanViewModel: ObservableObject {
         etaText = nil
         hintText = nil
         skippedCount = 0
+        lastScannedCount = 0
+        lastScanClean = false
         hasScanned = true
+        lastScannedSource = scanSource
 
         #if os(iOS)
         // Scanning is long and touch-free, so the display would otherwise sleep and
@@ -535,6 +561,7 @@ final class ScanViewModel: ObservableObject {
         // defaults isLocal to true.
         var unreadable: Set<String> = []
         for a in allAssets where !a.isLocal { unreadable.insert(a.id) }
+        lastScannedCount = allAssets.count
 
         // Step 1: identical detection by SHA-256, only for pixel-dimension
         // collisions (byte-identical files always share their dimensions, so this
@@ -561,6 +588,11 @@ final class ScanViewModel: ObservableObject {
             // every single scan.
         }
         statusText = "Hashing \(toHash.count) of \(allAssets.count) photos…"
+        if !unreadable.isEmpty && scanSource == .photosLibrary {
+            hintText = matchSimilar
+                ? "\(unreadable.count) of \(allAssets.count) photos are in iCloud only. Match similar will compare them using local previews."
+                : "\(unreadable.count) of \(allAssets.count) photos are in iCloud only and can't be hashed without downloading."
+        }
 
         if !toHash.isEmpty {
             progress = 0
@@ -796,14 +828,26 @@ final class ScanViewModel: ObservableObject {
         let dupCount = resultGroups.reduce(0) { $0 + $1.items.count - 1 }
         let identicalCount = resultGroups.filter { $0.mode == .identical }.count
         let similarCount = resultGroups.filter { $0.mode == .similar }.count
+        let comparedCount = allAssets.count - unreadable.count
         if resultGroups.isEmpty {
-            statusText = "No duplicates found across \(allAssets.count) photos."
+            if comparedCount == 0 && !unreadable.isEmpty {
+                statusText = "No local photos to compare."
+                lastScanClean = false
+            } else if !unreadable.isEmpty {
+                statusText = "No duplicates found across \(comparedCount) of \(allAssets.count) photos."
+                lastScanClean = false
+            } else {
+                statusText = "No duplicates found across \(allAssets.count) photo\(allAssets.count == 1 ? "" : "s")."
+                lastScanClean = true
+            }
         } else {
             var parts: [String] = []
             if identicalCount > 0 { parts.append("\(identicalCount) identical") }
             if similarCount > 0 { parts.append("\(similarCount) similar") }
             statusText = "\(parts.joined(separator: " · ")) groups · \(dupCount) extras of \(allAssets.count) photos."
+            lastScanClean = false
         }
+        scanGeneration += 1
         skippedCount = unreadable.count
         // Worth saying out loud: on a Mac set to optimise storage this can be the
         // entire library, and the scan then looks broken rather than limited.

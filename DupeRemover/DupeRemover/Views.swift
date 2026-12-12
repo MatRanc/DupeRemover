@@ -632,15 +632,15 @@ struct MatchInfoContent: View {
         VStack(alignment: .leading, spacing: 16) {
             section(
                 "Identical",
-                "Compares photos byte-for-byte. Catches exact duplicates: the same photo saved twice, imported more than once, or copied between folders. Fast and 100% reliable, but won't catch a photo that's been re-saved, resized, or edited — even one changed pixel makes it a different file."
+                "Compares photos byte-for-byte. Catches exact duplicates: the same photo saved twice, imported more than once, or copied between folders. Fast and 100% reliable, but won't catch a photo that's been re-saved, resized, or edited. Even one changed pixel makes it a different file."
             )
             section(
                 "Match similar photos",
-                "Uses Apple's on-device Vision framework to compare what photos look like, not how they're stored. Catches re-exported JPEGs, light edits, the same shot at different resolutions, or screenshots of the same image. Slower the first time because each photo is analyzed once — results are cached so repeat scans are fast."
+                "When checked, uses Apple's on-device Vision framework to compare what photos look like, not how they're stored. Catches re-exported JPEGs, light edits, the same shot at different resolutions, or screenshots of the same image. Slower the first time because each photo is analyzed once. Results are cached so repeat scans are fast."
             )
             section(
-                "Similarity slider",
-                "How alike two photos have to look before they're grouped. Higher is stricter — at 95% only photos that look almost identical are grouped. Lower catches more edited or cropped variants, at the risk of grouping photos that only resemble each other. 80% works well for most libraries."
+                "Loose to Strict",
+                "Controls how alike two photos have to look before they're grouped. Drag toward Strict (up to 95%) to group only photos that look almost identical. Drag toward Loose (down to 60%) to catch more edited or cropped variants, at the risk of grouping photos that only resemble each other. 80% works well for most libraries."
             )
 
             Text("Both modes run entirely on your device. Nothing is uploaded.")

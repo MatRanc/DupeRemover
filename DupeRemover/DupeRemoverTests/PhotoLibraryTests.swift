@@ -75,7 +75,7 @@ struct ResumeOnceTests {
     /// The completion handler, the 30s deadline and Cancel can all land together.
     @Test("only the first finisher resumes the continuation")
     func resumesOnceUnderContention() async {
-        let gate = ResumeOnce()
+        let gate = ResumeOnce<String>()
         var winners = 0
         let lock = NSLock()
 
@@ -95,7 +95,7 @@ struct ResumeOnceTests {
     /// installed after that, and still has to be resumed or the scan waits forever.
     @Test("finishing before the continuation arrives still resumes it")
     func resumesWhenCancelledFirst() async {
-        let gate = ResumeOnce()
+        let gate = ResumeOnce<String>()
         #expect(gate.finish("ignored"))
 
         let value: String? = await withCheckedContinuation { continuation in
@@ -107,7 +107,7 @@ struct ResumeOnceTests {
     /// The ordinary path: the request completes and its digest is what comes back.
     @Test("a completed request hands back its digest")
     func deliversTheDigest() async {
-        let gate = ResumeOnce()
+        let gate = ResumeOnce<String>()
         let value: String? = await withCheckedContinuation { continuation in
             gate.hold(continuation)
             DispatchQueue.global().async { gate.finish("digest") }
