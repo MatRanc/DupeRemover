@@ -35,6 +35,8 @@ struct ItemRow: View {
     let onToggle: () -> Void
     #if os(iOS)
     @State private var showingInfo = false
+    #else
+    @State private var showingPreview = false
     #endif
 
     var body: some View {
@@ -67,6 +69,27 @@ struct ItemRow: View {
                 Text(formatBytes(item.byteSize))
                     .font(.callout)
                     .foregroundStyle(.secondary)
+            }
+            Button {
+                showingPreview.toggle()
+            } label: {
+                Image(systemName: "eye")
+            }
+            .buttonStyle(.borderless)
+            .help("Preview photo")
+            .popover(isPresented: $showingPreview, arrowEdge: .trailing) {
+                VStack(spacing: 8) {
+                    ItemPreview(item: item, maxDim: 420)
+                        .clipShape(RoundedRectangle(cornerRadius: 8))
+                    Text(item.name)
+                        .font(.callout.weight(.medium))
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                    Text(Self.subtitle(for: item))
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                .padding(12)
             }
             if let url = item.localURL {
                 Button {
@@ -187,18 +210,18 @@ struct ItemThumbnail: View {
     }
 }
 
-// MARK: - Large preview (long-press / Haptic Touch)
+// MARK: - Large preview (long-press / popover / compare)
 
-#if os(iOS)
 struct ItemPreview: View {
     let item: ScanItem
+    var maxDim: CGFloat = 320
+    var maxPixel: CGFloat = 1200
     @State private var image: PlatformImage?
 
     // Cap the longest edge; height/width follow the photo's real aspect ratio so
     // the preview isn't letterboxed. Files report no dimensions, so they land on
     // the square fallback.
     private var previewSize: CGSize {
-        let maxDim: CGFloat = 320
         let w = CGFloat(max(item.pixelWidth, 1))
         let h = CGFloat(max(item.pixelHeight, 1))
         return w >= h
@@ -213,7 +236,7 @@ struct ItemPreview: View {
                     .resizable()
                     .scaledToFit()
             } else {
-                Color(.secondarySystemBackground)
+                Color.secondary.opacity(0.1)
                     .overlay { ProgressView() }
             }
         }
@@ -224,16 +247,269 @@ struct ItemPreview: View {
             image = nil
             switch item.source {
             case .asset(let id):
-                for await stage in PhotoLibrary.previewImages(forAssetID: id, maxPixel: 1200) {
+                for await stage in PhotoLibrary.previewImages(forAssetID: id, maxPixel: maxPixel) {
                     image = stage
                 }
             case .file(let url):
-                image = await FileSource.thumbnail(at: url, pointSize: 320, scale: 2)
+                image = await FileSource.thumbnail(at: url, pointSize: maxPixel / 2, scale: 2)
             }
         }
     }
 }
-#endif
+
+// MARK: - Side-by-side / paged group comparison with synchronized zoom & pan
+
+struct GroupCompareSheet: View {
+    let group: DuplicateGroup
+    @Binding var selected: Set<String>
+    var parentSize: CGSize? = nil
+    @Environment(\.dismiss) private var dismiss
+    #if os(iOS)
+    @Environment(\.horizontalSizeClass) private var sizeClass
+    #endif
+
+    // Shared across every photo in the group so zooming into a face zooms all
+    // candidates to the exact same region.
+    @State private var zoom: CGFloat = 1
+    @State private var gestureZoom: CGFloat = 1
+    @State private var pan: CGSize = .zero
+    @State private var gesturePan: CGSize = .zero
+
+    private var effectiveZoom: CGFloat {
+        min(max(zoom * gestureZoom, 1), 5)
+    }
+
+    private func clampedPan(_ raw: CGSize, zoom scale: CGFloat, maxDim: CGFloat) -> CGSize {
+        guard scale > 1 else { return .zero }
+        let limit = maxDim * (scale - 1) / 2
+        return CGSize(
+            width: min(max(raw.width, -limit), limit),
+            height: min(max(raw.height, -limit), limit)
+        )
+    }
+
+    private var isCompact: Bool {
+        #if os(iOS)
+        sizeClass == .compact
+        #else
+        false
+        #endif
+    }
+
+    #if os(macOS)
+    private var sheetWidth: CGFloat {
+        let parentW = parentSize?.width ?? 900
+        return min(max(parentW - 48, 620), 1240)
+    }
+
+    private var sheetHeight: CGFloat {
+        let parentH = parentSize?.height ?? 640
+        return min(max(parentH - 48, 500), 860)
+    }
+    #endif
+
+    private var cardMaxDim: CGFloat {
+        #if os(macOS)
+        let byWidth = (sheetWidth - 60) / CGFloat(min(max(group.items.count, 1), 2))
+        let byHeight = sheetHeight - 200
+        return max(260, min(byWidth, byHeight))
+        #else
+        return isCompact ? 340 : 420
+        #endif
+    }
+
+    var body: some View {
+        NavigationStack {
+            Group {
+                if isCompact {
+                    #if os(iOS)
+                    TabView {
+                        ForEach(Array(group.items.enumerated()), id: \.element.id) { index, item in
+                            compareCard(item: item, index: index, maxDim: cardMaxDim)
+                                .padding(.horizontal, 16)
+                                .padding(.bottom, 36)
+                        }
+                    }
+                    .tabViewStyle(.page(indexDisplayMode: .always))
+                    #endif
+                } else {
+                    GeometryReader { geo in
+                        let maxW = group.items.count <= 2
+                            ? max(260, (geo.size.width - 60) / CGFloat(max(group.items.count, 1)))
+                            : max(320, (geo.size.width - 80) / 2.2)
+                        let maxH = max(240, geo.size.height - 130)
+                        ScrollView(.horizontal) {
+                            HStack(alignment: .center, spacing: 20) {
+                                ForEach(Array(group.items.enumerated()), id: \.element.id) { index, item in
+                                    compareCard(item: item, index: index, maxWidth: maxW, maxHeight: maxH)
+                                }
+                            }
+                            .padding(.horizontal, 20)
+                            .padding(.vertical, 12)
+                            .frame(minWidth: geo.size.width, minHeight: geo.size.height)
+                        }
+                    }
+                }
+            }
+            .navigationTitle(group.mode == .identical ? "Compare identical" : "Compare similar")
+            .inlineNavigationTitle()
+            .toolbar {
+                #if os(iOS)
+                ToolbarItemGroup(placement: .bottomBar) {
+                    Spacer()
+                    zoomControls
+                    Spacer()
+                }
+                #else
+                ToolbarItemGroup(placement: .automatic) {
+                    zoomControls
+                }
+                #endif
+
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Done") { dismiss() }
+                }
+            }
+        }
+        #if os(macOS)
+        .frame(width: sheetWidth, height: sheetHeight)
+        #endif
+    }
+
+    @ViewBuilder
+    private var zoomControls: some View {
+        Button {
+            withAnimation(.snappy(duration: 0.2)) {
+                zoom = max(1, zoom - 0.75)
+                pan = clampedPan(pan, zoom: zoom, maxDim: cardMaxDim)
+            }
+        } label: {
+            Image(systemName: "minus.magnifyingglass")
+        }
+        .disabled(zoom <= 1)
+        .help("Zoom out")
+
+        Button {
+            withAnimation(.snappy(duration: 0.2)) {
+                zoom = 1
+                pan = .zero
+            }
+        } label: {
+            Text("\(Int((effectiveZoom * 100).rounded()))%")
+                .monospacedDigit()
+        }
+        .disabled(zoom <= 1)
+        .help("Reset zoom")
+
+        Button {
+            withAnimation(.snappy(duration: 0.2)) {
+                zoom = min(5, zoom + 0.75)
+            }
+        } label: {
+            Image(systemName: "plus.magnifyingglass")
+        }
+        .disabled(zoom >= 5)
+        .help("Zoom in")
+    }
+
+    private func compareCard(item: ScanItem, index: Int, maxDim: CGFloat) -> some View {
+        compareCard(item: item, index: index, maxWidth: maxDim, maxHeight: maxDim)
+    }
+
+    private func compareCard(item: ScanItem, index: Int, maxWidth: CGFloat, maxHeight: CGFloat) -> some View {
+        let isSelected = selected.contains(item.id)
+        let w = CGFloat(max(item.pixelWidth, 1))
+        let h = CGFloat(max(item.pixelHeight, 1))
+        let fittedScale = min(maxWidth / w, maxHeight / h)
+        let fittedDim = max(w * fittedScale, h * fittedScale)
+        let currentPan = clampedPan(
+            CGSize(width: pan.width + gesturePan.width, height: pan.height + gesturePan.height),
+            zoom: effectiveZoom,
+            maxDim: fittedDim
+        )
+        return VStack(spacing: 10) {
+            ItemPreview(item: item, maxDim: fittedDim, maxPixel: 2048)
+                .scaleEffect(effectiveZoom)
+                .offset(currentPan)
+                .clipShape(RoundedRectangle(cornerRadius: 8))
+                .contentShape(RoundedRectangle(cornerRadius: 8))
+                .overlay {
+                    RoundedRectangle(cornerRadius: 8)
+                        .stroke(isSelected ? Color.red : Color.clear, lineWidth: 3)
+                }
+                .onTapGesture(count: 2) {
+                    withAnimation(.snappy(duration: 0.22)) {
+                        if zoom > 1.05 {
+                            zoom = 1
+                            pan = .zero
+                        } else {
+                            zoom = 2.5
+                        }
+                    }
+                }
+                .gesture(
+                    MagnifyGesture()
+                        .onChanged { value in
+                            gestureZoom = value.magnification
+                        }
+                        .onEnded { value in
+                            zoom = min(max(zoom * value.magnification, 1), 5)
+                            gestureZoom = 1
+                            pan = clampedPan(pan, zoom: zoom, maxDim: fittedDim)
+                        }
+                )
+                .simultaneousGesture(
+                    // Stay out of TabView/ScrollView's way at 1× so swiping pages works unobstructed.
+                    DragGesture(minimumDistance: zoom > 1 ? 0 : 10_000)
+                        .onChanged { value in
+                            gesturePan = value.translation
+                        }
+                        .onEnded { value in
+                            let combined = CGSize(
+                                width: pan.width + value.translation.width,
+                                height: pan.height + value.translation.height
+                            )
+                            pan = clampedPan(combined, zoom: zoom, maxDim: fittedDim)
+                            gesturePan = .zero
+                        }
+                )
+
+            VStack(spacing: 2) {
+                Text(isCompact ? "\(index + 1) of \(group.items.count) · \(item.name)" : item.name)
+                    .font(.callout.weight(.medium))
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                if item.pixelWidth > 0, item.pixelHeight > 0 {
+                    Text("\(item.pixelWidth)×\(item.pixelHeight)" + (item.byteSize > 0 ? " · \(formatBytes(item.byteSize))" : ""))
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                } else if item.byteSize > 0 {
+                    Text(formatBytes(item.byteSize))
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            }
+
+            Picker("Action", selection: Binding(
+                get: { isSelected },
+                set: { markForTrash in
+                    if markForTrash {
+                        selected.insert(item.id)
+                    } else {
+                        selected.remove(item.id)
+                    }
+                }
+            )) {
+                Text("Keep").tag(false)
+                Text("Trash").tag(true)
+            }
+            .pickerStyle(.segmented)
+            .labelsHidden()
+            .frame(width: 160)
+            .tint(isSelected ? .red : nil)
+        }
+    }
+}
 
 // MARK: - Where a photo lives
 
@@ -438,6 +714,7 @@ struct AlbumPickerSheet: View {
                         ForEach(albums) { album in
                             row(title: album.title, count: album.count,
                                 isShared: album.isShared,
+                                thumbnailAssetID: album.keyAssetID,
                                 isSelected: scope == .album(album.id)) {
                                 onSelect(.album(album.id)); dismiss()
                             }
@@ -466,9 +743,13 @@ struct AlbumPickerSheet: View {
     }
 
     private func row(title: String, count: Int?, isShared: Bool = false,
+                     thumbnailAssetID: String? = nil,
                      isSelected: Bool, action: @escaping () -> Void) -> some View {
         Button(action: action) {
-            HStack {
+            HStack(spacing: 10) {
+                if let thumbnailAssetID {
+                    AlbumThumbnail(assetID: thumbnailAssetID)
+                }
                 Text(title).foregroundStyle(.primary)
                 if isShared {
                     Image(systemName: "person.2")
@@ -488,6 +769,37 @@ struct AlbumPickerSheet: View {
         #if os(macOS)
         .buttonStyle(.plain)
         #endif
+    }
+}
+
+private struct AlbumThumbnail: View {
+    let assetID: String
+    @State private var image: PlatformImage?
+    @Environment(\.displayScale) private var displayScale
+
+    var body: some View {
+        ZStack {
+            RoundedRectangle(cornerRadius: 6)
+                .fill(Color.secondary.opacity(0.12))
+            if let image {
+                Image(platform: image)
+                    .resizable()
+                    .scaledToFill()
+            } else {
+                Image(systemName: "photo")
+                    .font(.caption)
+                    .foregroundStyle(.tertiary)
+            }
+        }
+        .frame(width: 32, height: 32)
+        .clipShape(RoundedRectangle(cornerRadius: 6))
+        .task(id: assetID) {
+            image = await PhotoLibrary.thumbnail(
+                forAssetID: assetID,
+                pointSize: 32,
+                scale: displayScale
+            )
+        }
     }
 }
 
@@ -631,12 +943,12 @@ struct MatchInfoContent: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
             section(
-                "Identical",
+                "Exact only",
                 "Compares photos byte-for-byte. Catches exact duplicates: the same photo saved twice, imported more than once, or copied between folders. Fast and 100% reliable, but won't catch a photo that's been re-saved, resized, or edited. Even one changed pixel makes it a different file."
             )
             section(
-                "Match similar photos",
-                "When checked, uses Apple's on-device Vision framework to compare what photos look like, not how they're stored. Catches re-exported JPEGs, light edits, the same shot at different resolutions, or screenshots of the same image. Slower the first time because each photo is analyzed once. Results are cached so repeat scans are fast."
+                "Exact + Similar",
+                "Also uses Apple's on-device Vision framework to compare what photos look like, not how they're stored. Catches re-exported JPEGs, light edits, the same shot at different resolutions, or screenshots of the same image. Slower the first time because each photo is analyzed once. Results are cached so repeat scans are fast."
             )
             section(
                 "Loose to Strict",

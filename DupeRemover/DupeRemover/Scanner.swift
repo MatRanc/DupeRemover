@@ -195,10 +195,14 @@ nonisolated func sha256(of item: ScanItem) async -> String? {
 }
 
 /// The downscaled image handed to Vision, same target size from either source.
-nonisolated func visionImage(for item: ScanItem) async -> CGImage? {
+nonisolated func visionImage(for item: ScanItem, allowNetwork: Bool = false) async -> CGImage? {
     switch item.source {
     case .file(let url): return FileSource.cgImage(at: url, maxPixel: visionInputPixel)
-    case .asset(let id): return await PhotoLibrary.cgImage(forAssetID: id, maxPixel: visionInputPixel)
+    case .asset(let id): return await PhotoLibrary.cgImage(
+        forAssetID: id,
+        maxPixel: visionInputPixel,
+        allowNetwork: allowNetwork
+    )
     }
 }
 
@@ -257,8 +261,13 @@ final class ScanViewModel: ObservableObject {
     @Published private(set) var lastScannedCount = 0
     /// True when the last scan finished with zero duplicates (not cancelled or empty).
     @Published private(set) var lastScanClean = false
+    /// Whether the last completed scan ran the Match similar phase.
+    @Published private(set) var lastScanMatchedSimilar = false
     /// Incremented whenever a scan finishes cleanly, driving a subtle completion bounce.
     @Published private(set) var scanGeneration = 0
+    /// Shown as a real alert when deletion fails (e.g. shared-album assets Apple Photos protects).
+    @Published var deleteErrorTitle: String?
+    @Published var deleteErrorMessage: String?
 
     // Where to scan. Each platform defaults to the source it shipped with.
     #if os(macOS)
@@ -372,7 +381,9 @@ final class ScanViewModel: ObservableObject {
     // Every scan the user starts runs on `scanTask`, so Cancel reaches it whichever
     // phase it's in.
 
-    func startLibraryScan() { scanTask = Task { await self.scanLibrary() } }
+    func startLibraryScan(allowPreviewDownload: Bool = false) {
+        scanTask = Task { await self.scanLibrary(allowPreviewDownload: allowPreviewDownload) }
+    }
     func startFolderScan(_ folders: [URL]) { scanTask = Task { await self.scanFolders(folders) } }
     func startRescan() { scanTask = Task { await self.rescan() } }
 
@@ -424,12 +435,12 @@ final class ScanViewModel: ObservableObject {
         }
     }
 
-    func scanLibrary() async {
+    func scanLibrary(allowPreviewDownload: Bool = false) async {
         guard hasFullOrLimitedAccess else { return }
         scanSource = .photosLibrary
         let scope = self.scope
 
-        await withScanChrome {
+        await withScanChrome(allowPreviewDownload: allowPreviewDownload) {
             self.stepText = "Step 1 of \(self.totalSteps) · Reading library"
             self.statusText = "Reading your library…"
             self.progress = 0
@@ -484,6 +495,7 @@ final class ScanViewModel: ObservableObject {
     /// Resets the UI, runs `read` to gather items, then hands them to `runScan`.
     /// The two sources differ only in that first step.
     private func withScanChrome(
+        allowPreviewDownload: Bool = false,
         read: () async -> [ScanItem],
         emptyMessage: () -> String
     ) async {
@@ -496,6 +508,7 @@ final class ScanViewModel: ObservableObject {
         skippedCount = 0
         lastScannedCount = 0
         lastScanClean = false
+        lastScanMatchedSimilar = false
         hasScanned = true
         lastScannedSource = scanSource
 
@@ -520,7 +533,7 @@ final class ScanViewModel: ObservableObject {
             isScanning = false
             return
         }
-        await runScan(items)
+        await runScan(items, allowPreviewDownload: allowPreviewDownload)
     }
 
     /// Every phase leaves the UI the same way when the user stops it: nothing
@@ -538,7 +551,7 @@ final class ScanViewModel: ObservableObject {
 
     /// Internal rather than private only so the tests can hand it items an
     /// iCloud-optimised library would produce, which no folder scan can fake.
-    func runScan(_ allAssets: [ScanItem]) async {
+    func runScan(_ allAssets: [ScanItem], allowPreviewDownload: Bool = false) async {
         let totalSteps = self.totalSteps
         func beginStep(_ n: Int, _ name: String) {
             stepText = "Step \(n) of \(totalSteps) · \(name)"
@@ -589,9 +602,13 @@ final class ScanViewModel: ObservableObject {
         }
         statusText = "Hashing \(toHash.count) of \(allAssets.count) photos…"
         if !unreadable.isEmpty && scanSource == .photosLibrary {
-            hintText = matchSimilar
-                ? "\(unreadable.count) of \(allAssets.count) photos are in iCloud only. Match similar will compare them using local previews."
-                : "\(unreadable.count) of \(allAssets.count) photos are in iCloud only and can't be hashed without downloading."
+            if matchSimilar {
+                hintText = allowPreviewDownload
+                    ? "\(unreadable.count) of \(allAssets.count) photos are in iCloud only. Previews will be fetched in the next step."
+                    : "\(unreadable.count) of \(allAssets.count) photos are in iCloud only. Any with local previews will be checked in the next step."
+            } else {
+                hintText = "Skipping \(unreadable.count) of \(allAssets.count) iCloud-only photos. You'll get an option to include them when this finishes."
+            }
         }
 
         if !toHash.isEmpty {
@@ -656,7 +673,9 @@ final class ScanViewModel: ObservableObject {
                 let total = missing.count
                 progress = 0
                 statusText = "Analyzing 0/\(total) photos…"
-                hintText = "This may take a while. Fingerprints are cached, so future scans are much faster."
+                hintText = allowPreviewDownload
+                    ? "Apple Photos is fetching small previews from iCloud for on-device comparison. You can cancel anytime; completed photos stay cached."
+                    : "This may take a while. Fingerprints are cached, so future scans are much faster."
                 var done = 0
                 let analyzeStart = Date()
                 // Vision saturates the Neural Engine with very few concurrent
@@ -664,7 +683,7 @@ final class ScanViewModel: ObservableObject {
                 // request contention without speeding up inference.
                 await withTaskGroupLimited(items: missing, maxConcurrent: 4) { i -> (Int, ArchivedPrint?) in
                     if Task.isCancelled { return (i, nil) }
-                    guard let cg = await visionImage(for: allAssets[i]),
+                    guard let cg = await visionImage(for: allAssets[i], allowNetwork: allowPreviewDownload),
                           let obs = await computeFeaturePrintOffPool(from: cg),
                           let data = archiveFeaturePrint(obs) else { return (i, nil) }
                     return (i, ArchivedPrint(data: data, revision: obs.requestRevision))
@@ -849,6 +868,7 @@ final class ScanViewModel: ObservableObject {
         }
         scanGeneration += 1
         skippedCount = unreadable.count
+        lastScanMatchedSimilar = matchSimilar
         // Worth saying out loud: on a Mac set to optimise storage this can be the
         // entire library, and the scan then looks broken rather than limited.
         // Comparing photos means reading their pixels, and the app will not pull an
@@ -917,7 +937,12 @@ final class ScanViewModel: ObservableObject {
                 try await PhotoLibrary.deleteAssets(ids: assetIDs)
                 trashed.formUnion(assetIDs)
             } catch {
-                failed += assetIDs.count
+                let nsError = error as NSError
+                let userCancelled = nsError.domain == PHPhotosErrorDomain
+                    && nsError.code == PHPhotosError.userCancelled.rawValue
+                if !userCancelled {
+                    failed += assetIDs.count
+                }
             }
         }
 
@@ -932,14 +957,15 @@ final class ScanViewModel: ObservableObject {
             statusText = "Deleted \(trashed.count) — recoverable from the Trash or Recently Deleted."
                 + (failed > 0 ? " \(failed) could not be deleted." : "")
         } else if failed > 0 {
-            // Two different refusals, one message: a file the picker handed us from a
-            // read-only or provider-backed folder can't be moved to a Trash, and a
-            // shared-album photo you don't own isn't yours to delete. Say so, rather
-            // than leaving the user staring at "nothing happened".
-            statusText = "Couldn't delete \(failed) item\(failed == 1 ? "" : "s"). "
-                + "Shared photos you don't own, and files the system protects, can't be removed from here."
+            statusText = "Couldn't delete \(failed) item\(failed == 1 ? "" : "s")."
         } else {
             statusText = "Nothing deleted."
+        }
+        if failed > 0 {
+            deleteErrorTitle = "Couldn't Delete \(failed) Photo\(failed == 1 ? "" : "s")"
+            deleteErrorMessage = !assetIDs.isEmpty
+                ? "Apple Photos doesn't allow third-party apps to delete photos from shared albums or items you don't own.\n\nRemove them directly in the Photos app instead."
+                : "Some files couldn't be moved to the Trash because their folder is read-only or protected by the system."
         }
     }
 }

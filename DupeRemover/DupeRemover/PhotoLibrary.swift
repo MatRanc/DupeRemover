@@ -14,6 +14,7 @@ nonisolated struct AlbumOption: Identifiable, Hashable, Sendable {
     let title: String
     let count: Int
     let isShared: Bool      // an iCloud shared album, i.e. not only your photos
+    let keyAssetID: String? // cover photo for the album picker thumbnail
 }
 
 /// Where a library photo actually lives, for the row's Info action.
@@ -192,13 +193,17 @@ enum PhotoLibrary {
             result.enumerateObjects { collection, _, _ in
                 let opts = PHFetchOptions()
                 opts.predicate = NSPredicate(format: "mediaType == %d", PHAssetMediaType.image.rawValue)
-                let count = PHAsset.fetchAssets(in: collection, options: opts).count
+                let fetched = PHAsset.fetchAssets(in: collection, options: opts)
+                let count = fetched.count
                 guard count > 0, let title = collection.localizedTitle else { return }
+                let keyAssetID = PHAsset.fetchKeyAssets(in: collection, options: opts)?.firstObject?.localIdentifier
+                    ?? fetched.lastObject?.localIdentifier
                 out.append(AlbumOption(
                     id: collection.localIdentifier,
                     title: title,
                     count: count,
-                    isShared: collection.assetCollectionSubtype == .albumCloudShared
+                    isShared: collection.assetCollectionSubtype == .albumCloudShared,
+                    keyAssetID: keyAssetID
                 ))
             }
         }
@@ -334,16 +339,20 @@ enum PhotoLibrary {
     /// downscaled rendition Photos already keeps on device. Vision only ever wanted
     /// `maxPixel`, so that rendition is a perfectly good input — and it's the only way
     /// an optimised library gets fingerprinted at all.
-    nonisolated static func cgImage(forAssetID id: String, maxPixel: CGFloat) async -> CGImage? {
+    nonisolated static func cgImage(
+        forAssetID id: String,
+        maxPixel: CGFloat,
+        allowNetwork: Bool = false
+    ) async -> CGImage? {
         guard let asset = PHAsset.fetchAssets(withLocalIdentifiers: [id], options: nil).firstObject
         else { return nil }
         let image = await requestPlatformImage(
             for: asset,
             targetSize: CGSize(width: maxPixel, height: maxPixel),
             contentMode: .aspectFit,
-            allowNetwork: false,
+            allowNetwork: allowNetwork,
             deliveryMode: .opportunistic,
-            timeout: 30
+            timeout: allowNetwork ? 60 : 30
         )
         guard let cg = image?.cgImage else { return nil }
         // A print computed from a 100px placeholder isn't comparable with prints from

@@ -5,11 +5,16 @@ import UniformTypeIdentifiers
 struct ContentView: View {
     @StateObject private var vm = ScanViewModel()
     @State private var showingMatchInfo = false
-    /// Shown once, unprompted, on the very first launch: "Match similar photos" is
-    /// the toggle that decides what a scan can find, and it's off by default.
-    @AppStorage("hasSeenMatchInfo") private var hasSeenMatchInfo = false
+    /// Once the user explicitly picks Exact only / Exact + Similar, stop applying
+    /// per-source defaults when they switch between Photos Library and Local Folder.
+    @State private var userTouchedMatchMode = false
     @State private var showingAlbumPicker = false
     @State private var showingFolderPicker = false
+    @State private var showingDownloadConfirm = false
+    @State private var comparingGroup: DuplicateGroup?
+    #if os(macOS)
+    @State private var windowSize: CGSize = CGSize(width: 960, height: 680)
+    #endif
     #if os(iOS)
     @Environment(\.scenePhase) private var scenePhase
     @State private var showingDeleteConfirm = false
@@ -33,9 +38,12 @@ struct ContentView: View {
                 }
         }
         .task {
-            showMatchInfoOnFirstLaunch()
+            applyDefaultMatchMode(for: vm.scanSource)
             vm.refreshAuthStatus()
             if vm.hasFullOrLimitedAccess { await vm.loadAlbums() }
+        }
+        .onChange(of: vm.scanSource) { _, source in
+            applyDefaultMatchMode(for: source)
         }
         .onChange(of: scenePhase) { _, phase in
             if phase == .active { vm.refreshAuthStatus() }
@@ -43,6 +51,31 @@ struct ContentView: View {
         .sheet(isPresented: $showingMatchInfo) { MatchInfoSheet() }
         .sheet(isPresented: $showingAbout) { AboutSheet() }
         .sheet(isPresented: $showingAlbumPicker) { albumPicker }
+        .sheet(item: $comparingGroup) { group in
+            GroupCompareSheet(group: group, selected: $vm.selected)
+        }
+        .alert(
+            "Download \(vm.skippedCount) preview\(vm.skippedCount == 1 ? "" : "s") (~\(estimatedDownloadSize))?",
+            isPresented: $showingDownloadConfirm
+        ) {
+            Button("Download & Scan") {
+                vm.startLibraryScan(allowPreviewDownload: true)
+            }
+            Button("Cancel", role: .cancel) { }
+        } message: {
+            Text(downloadEstimateMessage)
+        }
+        .alert(
+            vm.deleteErrorTitle ?? "Couldn't Delete",
+            isPresented: Binding(
+                get: { vm.deleteErrorMessage != nil },
+                set: { if !$0 { vm.deleteErrorMessage = nil; vm.deleteErrorTitle = nil } }
+            )
+        ) {
+            Button("OK", role: .cancel) { }
+        } message: {
+            Text(vm.deleteErrorMessage ?? "")
+        }
         .fileImporter(
             isPresented: $showingFolderPicker,
             allowedContentTypes: [.folder],
@@ -54,7 +87,9 @@ struct ContentView: View {
         }
         #else
         VStack(spacing: 0) {
-            macToolbar
+            matchingRow
+                .padding(.horizontal, 12)
+                .padding(.vertical, 8)
             Divider()
             results
             if !vm.groups.isEmpty {
@@ -63,12 +98,49 @@ struct ContentView: View {
             }
         }
         .frame(minWidth: 680, minHeight: 560)
+        .background {
+            GeometryReader { geo in
+                Color.clear
+                    .onAppear { windowSize = geo.size }
+                    .onChange(of: geo.size) { _, size in windowSize = size }
+            }
+        }
+        .navigationTitle("")
+        .toolbar { macWindowToolbar }
         .task {
-            showMatchInfoOnFirstLaunch()
+            applyDefaultMatchMode(for: vm.scanSource)
             vm.refreshAuthStatus()
             if vm.hasFullOrLimitedAccess { await vm.loadAlbums() }
         }
+        .onChange(of: vm.scanSource) { _, source in
+            applyDefaultMatchMode(for: source)
+        }
         .sheet(isPresented: $showingAlbumPicker) { albumPicker }
+        .sheet(item: $comparingGroup) { group in
+            GroupCompareSheet(group: group, selected: $vm.selected, parentSize: windowSize)
+        }
+        .alert(
+            "Download \(vm.skippedCount) preview\(vm.skippedCount == 1 ? "" : "s") (~\(estimatedDownloadSize))?",
+            isPresented: $showingDownloadConfirm
+        ) {
+            Button("Download & Scan") {
+                vm.startLibraryScan(allowPreviewDownload: true)
+            }
+            Button("Cancel", role: .cancel) { }
+        } message: {
+            Text(downloadEstimateMessage)
+        }
+        .alert(
+            vm.deleteErrorTitle ?? "Couldn't Delete",
+            isPresented: Binding(
+                get: { vm.deleteErrorMessage != nil },
+                set: { if !$0 { vm.deleteErrorMessage = nil; vm.deleteErrorTitle = nil } }
+            )
+        ) {
+            Button("OK", role: .cancel) { }
+        } message: {
+            Text(vm.deleteErrorMessage ?? "")
+        }
         #endif
     }
 
@@ -94,6 +166,33 @@ struct ContentView: View {
         .disabled(vm.isScanning)
     }
 
+    var matchModePicker: some View {
+        Picker("Match mode", selection: matchModeBinding) {
+            Text("Exact only").tag(false)
+            Text("Exact + Similar").tag(true)
+        }
+        .pickerStyle(.segmented)
+        .labelsHidden()
+        .disabled(vm.isScanning)
+    }
+
+    private var matchModeBinding: Binding<Bool> {
+        Binding(
+            get: { vm.matchSimilar },
+            set: {
+                userTouchedMatchMode = true
+                vm.matchSimilar = $0
+            }
+        )
+    }
+
+    /// Photos Library defaults to Exact + Similar so iCloud-optimised libraries
+    /// work on the first click; Local Folder defaults to fast Exact only.
+    private func applyDefaultMatchMode(for source: ScanSource) {
+        guard !userTouchedMatchMode else { return }
+        vm.matchSimilar = (source == .photosLibrary)
+    }
+
     /// The slider reads as "how alike two photos must look", which is the way
     /// round people expect a percentage to work. The model keeps the number the
     /// comparison actually uses: the distance it will tolerate.
@@ -107,12 +206,6 @@ struct ContentView: View {
                 }
             }
         )
-    }
-
-    private func showMatchInfoOnFirstLaunch() {
-        guard !hasSeenMatchInfo else { return }
-        hasSeenMatchInfo = true
-        showingMatchInfo = true
     }
 
     /// Where the user changes which photos this app may see.
@@ -174,7 +267,7 @@ struct ContentView: View {
                 scanProgress
                     .transition(.opacity)
             } else if vm.groups.isEmpty {
-                VStack(spacing: 10) {
+                VStack(spacing: 12) {
                     if vm.lastScanClean && hasScannedCurrentSource {
                         Image(systemName: "checkmark.circle.fill")
                             .font(.system(size: 52))
@@ -186,19 +279,38 @@ struct ContentView: View {
                             .foregroundStyle(.secondary)
                             .multilineTextAlignment(.center)
                             .padding(.horizontal, 40)
+                    } else if !hasScannedCurrentSource {
+                        Image(systemName: vm.scanSource == .folder ? "folder" : "photo.on.rectangle.angled")
+                            .font(.system(size: 48))
+                            .foregroundStyle(.tertiary)
+                            .contentTransition(.symbolEffect(.replace))
+                        Text(vm.scanSource == .folder ? "Find duplicate photos" : "Scan your Photos Library")
+                            .font(.title3.weight(.medium))
+                        Text(welcomeSubtitle)
+                            .font(.callout)
+                            .foregroundStyle(.secondary)
+                            .multilineTextAlignment(.center)
+                            .frame(maxWidth: 420)
+                            .padding(.horizontal, 32)
+                            .contentTransition(.opacity)
+                            .animation(.easeInOut(duration: 0.15), value: vm.matchSimilar)
+                        Button(action: startScan) {
+                            Label(
+                                vm.scanSource == .folder
+                                    ? "Choose folder…"
+                                    : (vm.scope == .entireLibrary ? "Scan Photos Library" : "Scan \(vm.scopeTitle)"),
+                                systemImage: vm.scanSource == .folder ? "folder" : "sparkle.magnifyingglass"
+                            )
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.large)
+                        .padding(.top, 4)
                     } else {
                         Image(systemName: "photo.on.rectangle.angled")
                             .font(.system(size: 52))
                             .foregroundStyle(.tertiary)
                         Text(emptyStatePrompt)
                             .foregroundStyle(.secondary)
-                            .multilineTextAlignment(.center)
-                            .padding(.horizontal, 40)
-                    }
-                    if !hasScannedCurrentSource && vm.scanSource == .photosLibrary {
-                        Text("Identical matching checks originals stored on this \(deviceWord). Turn on Match similar photos to also include iCloud photos using their local previews, without downloading anything.")
-                            .font(.caption)
-                            .foregroundStyle(.tertiary)
                             .multilineTextAlignment(.center)
                             .padding(.horizontal, 40)
                     }
@@ -257,7 +369,20 @@ struct ContentView: View {
     /// exactly what an optimised library keeps on device — so where that's still
     /// switched off, this is one tap from finding what was skipped.
     private var showsICloudNote: Bool {
-        vm.scanSource == .photosLibrary && vm.skippedCount > 0 && !vm.isScanning
+        hasScannedCurrentSource && vm.scanSource == .photosLibrary && vm.skippedCount > 0 && !vm.isScanning
+    }
+
+    private var welcomeSubtitle: String {
+        switch (vm.scanSource, vm.matchSimilar) {
+        case (.folder, false):
+            return "Finds exact byte-for-byte duplicate files in any folder."
+        case (.folder, true):
+            return "Finds exact copies plus visually similar shots, edits, and resizes in any folder."
+        case (.photosLibrary, false):
+            return "Finds exact duplicates among originals stored on this \(deviceWord)."
+        case (.photosLibrary, true):
+            return "Finds exact duplicates and similar shots on this \(deviceWord), including iCloud photos via local previews."
+        }
     }
 
     private var hasScannedCurrentSource: Bool {
@@ -279,10 +404,30 @@ struct ContentView: View {
     }
 
     private var iCloudCountLabel: String {
-        if vm.lastScannedCount > 0 {
-            return "\(vm.skippedCount) of \(vm.lastScannedCount) photo\(vm.lastScannedCount == 1 ? " is" : "s are") in iCloud only"
+        if vm.lastScannedCount > 1 {
+            return "\(vm.skippedCount) of \(vm.lastScannedCount) photos \(vm.skippedCount == 1 ? "is" : "are") in iCloud only"
         }
         return "\(vm.skippedCount) photo\(vm.skippedCount == 1 ? " is" : "s are") in iCloud only"
+    }
+
+    private var estimatedDownloadSize: String {
+        // ~100 KB per 448px display preview is a realistic ballpark; originals are never fetched.
+        let bytes = max(Int64(vm.skippedCount) * 100_000, 100_000)
+        if bytes >= 1_000_000_000 {
+            let gb = Double(bytes) / 1_000_000_000
+            return String(format: "%.1f GB", gb)
+        } else if bytes >= 1_000_000 {
+            let mb = Int((Double(bytes) / 1_000_000).rounded())
+            return "\(mb) MB"
+        } else {
+            let kb = Int((Double(bytes) / 1_000).rounded())
+            return "\(kb) KB"
+        }
+    }
+
+    private var downloadEstimateMessage: String {
+        "Similar matching only needs small previews, so full originals won't be downloaded.\n\n"
+        + "Apple Photos manages these previews automatically and clears them when your \(deviceWord) needs space. You can cancel anytime."
     }
 
     @ViewBuilder
@@ -293,21 +438,26 @@ struct ContentView: View {
                     .font(.callout)
                     .foregroundStyle(.secondary)
 
-                if vm.matchSimilar {
-                    Text("These photos don't have a large enough preview on this \(deviceWord) yet. "
-                         + "View or download them in Photos to include them in a scan.")
+                if vm.lastScanMatchedSimilar {
+                    Text("These photos don't have a large enough preview on this \(deviceWord) yet.")
                         .font(.caption)
                         .foregroundStyle(.tertiary)
                         .multilineTextAlignment(.center)
                         .padding(.horizontal, 40)
+                    Button("Download previews and scan again") {
+                        showingDownloadConfirm = true
+                    }
+                    .buttonStyle(.bordered)
+                    .padding(.top, 2)
                 } else {
-                    Text("Match similar photos can compare these using the local previews "
+                    Text("Exact + Similar can compare these using the local previews "
                          + "already on this \(deviceWord), without downloading anything.")
                         .font(.caption)
                         .foregroundStyle(.tertiary)
                         .multilineTextAlignment(.center)
                         .padding(.horizontal, 40)
-                    Button("Match similar photos and scan again") {
+                    Button("Scan with Exact + Similar") {
+                        userTouchedMatchMode = true
                         vm.matchSimilar = true
                         vm.startLibraryScan()
                     }
@@ -392,6 +542,13 @@ struct ContentView: View {
                     .foregroundStyle(.secondary)
             }
             Spacer()
+            Button {
+                comparingGroup = group
+            } label: {
+                Label("Compare", systemImage: "rectangle.split.2x1")
+            }
+            .buttonStyle(.borderless)
+            .font(.callout)
         }
         .textCase(nil)
         .font(.subheadline)
@@ -440,12 +597,9 @@ extension ContentView {
             }
             .animation(.snappy(duration: 0.22), value: vm.scanSource)
 
-            VStack(spacing: 6) {
-                HStack {
-                    Toggle(isOn: $vm.matchSimilar) {
-                        Text("Match similar photos")
-                    }
-                    .disabled(vm.isScanning)
+            VStack(spacing: 8) {
+                HStack(spacing: 8) {
+                    matchModePicker
 
                     Button {
                         showingMatchInfo = true
@@ -455,25 +609,28 @@ extension ContentView {
                     .buttonStyle(.borderless)
                 }
 
-                HStack(spacing: 8) {
-                    Text("Loose")
-                        .foregroundStyle(.secondary)
-                        .font(.callout)
-                    Slider(value: similarity, in: 60...95, onEditingChanged: { editing in
-                        if !editing { vm.tolerancePercent = vm.tolerancePercent.rounded() }
-                    })
-                    Text("Strict")
-                        .foregroundStyle(.secondary)
-                        .font(.callout)
-                    Text("\(Int(similarity.wrappedValue.rounded()))%")
-                        .monospacedDigit()
-                        .frame(width: 36, alignment: .trailing)
-                        .foregroundStyle(.tertiary)
-                        .font(.caption)
+                if vm.matchSimilar {
+                    HStack(spacing: 8) {
+                        Text("Loose")
+                            .foregroundStyle(.secondary)
+                            .font(.callout)
+                        Slider(value: similarity, in: 60...95, onEditingChanged: { editing in
+                            if !editing { vm.tolerancePercent = vm.tolerancePercent.rounded() }
+                        })
+                        Text("Strict")
+                            .foregroundStyle(.secondary)
+                            .font(.callout)
+                        Text("\(Int(similarity.wrappedValue.rounded()))%")
+                            .monospacedDigit()
+                            .frame(width: 36, alignment: .trailing)
+                            .foregroundStyle(.tertiary)
+                            .font(.caption)
+                    }
+                    .disabled(vm.isScanning)
+                    .transition(.opacity.combined(with: .move(edge: .top)))
                 }
-                .opacity(vm.matchSimilar ? 1 : 0.4)
-                .disabled(!vm.matchSimilar || vm.isScanning)
             }
+            .animation(.snappy(duration: 0.2), value: vm.matchSimilar)
         }
         .padding(.horizontal)
         .padding(.vertical, 12)
@@ -529,22 +686,11 @@ extension ContentView {
 
 #if os(macOS)
 extension ContentView {
-    var macToolbar: some View {
-        VStack(spacing: 10) {
-            primaryRow
-            matchingRow
-        }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 10)
-    }
-
-    private var primaryRow: some View {
-        HStack(spacing: 10) {
+    @ToolbarContentBuilder
+    var macWindowToolbar: some ToolbarContent {
+        ToolbarItemGroup(placement: .navigation) {
             sourcePicker
-                .fixedSize()
 
-            // Scope first, then the button that acts on it: you pick what to scan
-            // before you scan it.
             if vm.scanSource == .photosLibrary {
                 Button {
                     showingAlbumPicker = true
@@ -554,20 +700,16 @@ extension ContentView {
                 }
                 .disabled(vm.isScanning)
                 .help("Choose which photos to scan")
-                .transition(.opacity.combined(with: .scale(scale: 0.94)))
             }
 
             Button(action: startScan) {
-                (vm.scanSource == .folder
+                vm.scanSource == .folder
                     ? Label("Choose folder…", systemImage: "folder")
-                    : Label("Scan", systemImage: "sparkle.magnifyingglass"))
-                    .contentTransition(.opacity)
+                    : Label("Scan", systemImage: "sparkle.magnifyingglass")
             }
             .disabled(vm.isScanning
                       || (vm.scanSource == .photosLibrary && !vm.hasFullOrLimitedAccess))
 
-            // Only the folder source needs this: "Scan" already rescans,
-            // whereas "Choose folder…" would make you pick the same folder again.
             if vm.scanSource == .folder, !vm.lastScannedFolders.isEmpty {
                 Button {
                     vm.startRescan()
@@ -577,32 +719,29 @@ extension ContentView {
                 .disabled(vm.isScanning)
                 .help("Rescan " + vm.lastScannedFolders.map { $0.lastPathComponent }
                         .joined(separator: ", "))
-                .transition(.opacity.combined(with: .scale(scale: 0.94)))
             }
+        }
 
-            Spacer(minLength: 8)
-
+        ToolbarItemGroup(placement: .primaryAction) {
             cacheMenu
-                .menuStyle(.borderlessButton)
-                .fixedSize()
                 .help("Cache options")
 
-            Button(role: .destructive) {
-                Task { await vm.deleteSelected() }
-            } label: {
-                Label("Move \(vm.selected.count) to Trash", systemImage: "trash")
+            if !vm.groups.isEmpty {
+                Button(role: .destructive) {
+                    Task { await vm.deleteSelected() }
+                } label: {
+                    Label("Move \(vm.selected.count) to Trash", systemImage: "trash")
+                }
+                .disabled(vm.selected.isEmpty || vm.isScanning)
+                .keyboardShortcut(.delete)
             }
-            .disabled(vm.selected.isEmpty || vm.isScanning)
-            .keyboardShortcut(.delete)
         }
-        .animation(.snappy(duration: 0.22), value: vm.scanSource)
     }
 
     private var matchingRow: some View {
         HStack(spacing: 10) {
-            Toggle("Match similar photos", isOn: $vm.matchSimilar)
-                .toggleStyle(.checkbox)
-                .disabled(vm.isScanning)
+            matchModePicker
+                .controlSize(.small)
                 .fixedSize()
 
             Button {
@@ -616,40 +755,49 @@ extension ContentView {
                 MatchInfoContent().frame(width: 380)
             }
 
-            HStack(spacing: 6) {
-                Text("Loose")
-                    .foregroundStyle(.secondary)
-                Slider(value: similarity, in: 60...95, onEditingChanged: { editing in
-                    if !editing { vm.tolerancePercent = vm.tolerancePercent.rounded() }
-                })
-                    .frame(minWidth: 90, idealWidth: 130, maxWidth: 160)
-                Text("Strict")
-                    .foregroundStyle(.secondary)
-                Text("\(Int(similarity.wrappedValue.rounded()))%")
-                    .monospacedDigit()
-                    .frame(width: 32, alignment: .leading)
-                    .foregroundStyle(.tertiary)
-                    .font(.caption)
+            if vm.matchSimilar {
+                HStack(spacing: 6) {
+                    Text("Loose")
+                        .foregroundStyle(.secondary)
+                    Slider(value: similarity, in: 60...95, onEditingChanged: { editing in
+                        if !editing { vm.tolerancePercent = vm.tolerancePercent.rounded() }
+                    })
+                        .frame(minWidth: 90, idealWidth: 130, maxWidth: 160)
+                    Text("Strict")
+                        .foregroundStyle(.secondary)
+                    Text("\(Int(similarity.wrappedValue.rounded()))%")
+                        .monospacedDigit()
+                        .frame(width: 32, alignment: .leading)
+                        .foregroundStyle(.tertiary)
+                        .font(.caption)
+                }
+                .font(.callout)
+                .disabled(vm.isScanning)
+                .help("Set how closely photos must match (80% works for most libraries)")
+                .layoutPriority(1)
+                .transition(.opacity.combined(with: .scale(scale: 0.96)))
             }
-            .font(.callout)
-            .disabled(!vm.matchSimilar || vm.isScanning)
-            .help("Drag toward Loose to catch more edited or cropped variants, or toward Strict for near-identical matches. 80% works well for most libraries.")
-            .layoutPriority(1)
 
             Spacer(minLength: 8)
 
-            Button("Select all but first") {
-                vm.selectAllButFirstInEveryGroup()
-            }
-            .disabled(vm.groups.isEmpty || vm.isScanning)
-            .fixedSize()
+            if !vm.groups.isEmpty {
+                Button("Select all but first") {
+                    vm.selectAllButFirstInEveryGroup()
+                }
+                .disabled(vm.isScanning)
+                .fixedSize()
+                .transition(.opacity)
 
-            Button("Clear selection") {
-                vm.clearSelection()
+                Button("Clear selection") {
+                    vm.clearSelection()
+                }
+                .disabled(vm.selected.isEmpty)
+                .fixedSize()
+                .transition(.opacity)
             }
-            .disabled(vm.selected.isEmpty)
-            .fixedSize()
         }
+        .animation(.snappy(duration: 0.2), value: vm.matchSimilar)
+        .animation(.snappy(duration: 0.2), value: vm.groups.isEmpty)
     }
 
     var statusBar: some View {
