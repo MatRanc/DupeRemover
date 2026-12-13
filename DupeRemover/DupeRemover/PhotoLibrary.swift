@@ -7,14 +7,23 @@ import UIKit
 import AppKit
 #endif
 
+nonisolated enum AlbumKind: Hashable, Sendable {
+    case smart
+    case user
+    case shared
+}
+
 // A named album the user can optionally scope a scan to. The default scan covers
 // the entire library; picking an album just narrows the fetch.
 nonisolated struct AlbumOption: Identifiable, Hashable, Sendable {
     let id: String          // PHAssetCollection.localIdentifier
     let title: String
     let count: Int
-    let isShared: Bool      // an iCloud shared album, i.e. not only your photos
-    let keyAssetID: String? // cover photo for the album picker thumbnail
+    let kind: AlbumKind
+    let symbolName: String? // SF Symbol for smart albums
+    let keyAssetID: String? // cover photo for user/shared album thumbnails
+
+    var isShared: Bool { kind == .shared }
 }
 
 /// Where a library photo actually lives, for the row's Info action.
@@ -185,34 +194,100 @@ enum PhotoLibrary {
         return assets
     }
 
-    /// User-visible albums (smart albums + user collections) with non-zero counts.
-    nonisolated static func fetchAlbums() -> [AlbumOption] {
-        var out: [AlbumOption] = []
+    /// Sidebar order and SF Symbol for PhotoKit smart albums.
+    nonisolated static func smartAlbumMetadata(
+        for subtype: PHAssetCollectionSubtype
+    ) -> (order: Int, symbol: String) {
+        switch subtype {
+        case .smartAlbumUserLibrary:    return (0,  "clock")
+        case .smartAlbumFavorites:      return (1,  "heart")
+        case .smartAlbumRecentlyAdded:  return (2,  "clock.arrow.circlepath")
+        case .smartAlbumSelfPortraits:  return (3,  "person.crop.square")
+        case .smartAlbumLivePhotos:     return (4,  "livephoto")
+        case .smartAlbumDepthEffect:    return (5,  "f.cursive.circle")
+        case .smartAlbumPanoramas:      return (6,  "pano")
+        case .smartAlbumScreenshots:    return (7,  "camera.viewfinder")
+        case .smartAlbumBursts:         return (8,  "square.stack.3d.down.right")
+        case .smartAlbumRAW:            return (9,  "camera.aperture")
+        case .smartAlbumAnimated:       return (10, "square.stack")
+        case .smartAlbumLongExposures:  return (11, "rays")
+        case .smartAlbumUnableToUpload: return (12, "icloud.slash")
+        default:                        return (99, "photo.on.rectangle")
+        }
+    }
 
-        func collect(_ result: PHFetchResult<PHAssetCollection>) {
+    /// User-visible albums (smart albums, user albums, shared albums) with non-zero counts.
+    nonisolated static func fetchAlbums() -> [AlbumOption] {
+        var smart: [(order: Int, option: AlbumOption)] = []
+        var user: [AlbumOption] = []
+        var shared: [AlbumOption] = []
+
+        func collect(
+            _ result: PHFetchResult<PHAssetCollection>,
+            isSmart: Bool
+        ) {
             result.enumerateObjects { collection, _, _ in
                 let opts = PHFetchOptions()
+                opts.includeAssetSourceTypes = allSources
                 opts.predicate = NSPredicate(format: "mediaType == %d", PHAssetMediaType.image.rawValue)
                 let fetched = PHAsset.fetchAssets(in: collection, options: opts)
                 let count = fetched.count
                 guard count > 0, let title = collection.localizedTitle else { return }
-                let keyAssetID = PHAsset.fetchKeyAssets(in: collection, options: opts)?.firstObject?.localIdentifier
-                    ?? fetched.lastObject?.localIdentifier
-                out.append(AlbumOption(
-                    id: collection.localIdentifier,
-                    title: title,
-                    count: count,
-                    isShared: collection.assetCollectionSubtype == .albumCloudShared,
-                    keyAssetID: keyAssetID
-                ))
+
+                if isSmart {
+                    let meta = smartAlbumMetadata(for: collection.assetCollectionSubtype)
+                    smart.append((
+                        order: meta.order,
+                        option: AlbumOption(
+                            id: collection.localIdentifier,
+                            title: title,
+                            count: count,
+                            kind: .smart,
+                            symbolName: meta.symbol,
+                            keyAssetID: nil
+                        )
+                    ))
+                } else {
+                    let kind: AlbumKind = collection.assetCollectionSubtype == .albumCloudShared
+                        ? .shared : .user
+                    let keyAssetID = PHAsset.fetchKeyAssets(in: collection, options: opts)?
+                        .firstObject?.localIdentifier
+                        ?? fetched.lastObject?.localIdentifier
+                    let option = AlbumOption(
+                        id: collection.localIdentifier,
+                        title: title,
+                        count: count,
+                        kind: kind,
+                        symbolName: nil,
+                        keyAssetID: keyAssetID
+                    )
+                    if kind == .shared {
+                        shared.append(option)
+                    } else {
+                        user.append(option)
+                    }
+                }
             }
         }
 
         collect(PHAssetCollection.fetchAssetCollections(
-            with: .smartAlbum, subtype: .any, options: nil))
+            with: .smartAlbum, subtype: .any, options: nil), isSmart: true)
         collect(PHAssetCollection.fetchAssetCollections(
-            with: .album, subtype: .any, options: nil))
-        return out.sorted { $0.count > $1.count }
+            with: .album, subtype: .any, options: nil), isSmart: false)
+
+        let byCountThenTitle: (AlbumOption, AlbumOption) -> Bool = {
+            if $0.count != $1.count { return $0.count > $1.count }
+            return $0.title.localizedStandardCompare($1.title) == .orderedAscending
+        }
+
+        let sortedSmart = smart.sorted {
+            if $0.order != $1.order { return $0.order < $1.order }
+            return byCountThenTitle($0.option, $1.option)
+        }.map(\.option)
+
+        return sortedSmart
+            + user.sorted(by: byCountThenTitle)
+            + shared.sorted(by: byCountThenTitle)
     }
 
     /// Where one photo lives: the library it came from and the albums holding it.
@@ -332,13 +407,17 @@ enum PhotoLibrary {
 
     // MARK: Image requests (similarity + thumbnails)
 
-    /// A downscaled CGImage suitable for Vision feature-print generation. Local-only.
+    /// A downscaled CGImage suitable for Vision feature-print generation.
     ///
     /// Opportunistic, not `.highQualityFormat`: with network access off, asking for full
     /// quality returns nil for an iCloud-only asset rather than falling back to the
     /// downscaled rendition Photos already keeps on device. Vision only ever wanted
     /// `maxPixel`, so that rendition is a perfectly good input — and it's the only way
     /// an optimised library gets fingerprinted at all.
+    ///
+    /// When `allowNetwork` is true, transient iCloud / Shared Stream download errors
+    /// (e.g. CloudPhotoLibraryErrorDomain Code=81 under throttling or spotty Wi-Fi)
+    /// are retried briefly with backoff before giving up on the asset.
     nonisolated static func cgImage(
         forAssetID id: String,
         maxPixel: CGFloat,
@@ -346,22 +425,35 @@ enum PhotoLibrary {
     ) async -> CGImage? {
         guard let asset = PHAsset.fetchAssets(withLocalIdentifiers: [id], options: nil).firstObject
         else { return nil }
-        let image = await requestPlatformImage(
-            for: asset,
-            targetSize: CGSize(width: maxPixel, height: maxPixel),
-            contentMode: .aspectFit,
-            allowNetwork: allowNetwork,
-            deliveryMode: .opportunistic,
-            timeout: allowNetwork ? 60 : 30
-        )
-        guard let cg = image?.cgImage else { return nil }
-        // A print computed from a 100px placeholder isn't comparable with prints from
-        // sharp images, and the cache key is (id, mtime, token) — downloading the
-        // original later won't invalidate it, so a bad print would stick forever.
-        // ponytail: crude size floor; tag prints with their source resolution if
-        // distances turn out noisy.
-        guard CGFloat(max(cg.width, cg.height)) >= maxPixel / 2 else { return nil }
-        return cg
+
+        let retryDelays: [Duration] = allowNetwork ? [.milliseconds(1500), .milliseconds(3500)] : []
+        for attempt in 0...retryDelays.count {
+            if Task.isCancelled { return nil }
+            let outcome = await requestPlatformImage(
+                for: asset,
+                targetSize: CGSize(width: maxPixel, height: maxPixel),
+                contentMode: .aspectFit,
+                allowNetwork: allowNetwork,
+                deliveryMode: .opportunistic,
+                timeout: allowNetwork ? 60 : 30
+            )
+            // A print computed from a 100px placeholder isn't comparable with prints from
+            // sharp images, and the cache key is (id, mtime, token) — downloading the
+            // original later won't invalidate it, so a bad print would stick forever.
+            // ponytail: crude size floor; tag prints with their source resolution if
+            // distances turn out noisy.
+            if let cg = outcome.image?.cgImage,
+               CGFloat(max(cg.width, cg.height)) >= maxPixel / 2 {
+                return cg
+            }
+            guard outcome.retryableError, attempt < retryDelays.count else { return nil }
+            do {
+                try await Task.sleep(for: retryDelays[attempt])
+            } catch {
+                return nil
+            }
+        }
+        return nil
     }
 
     /// Progressively delivers images for the long-press preview: Photos yields a
@@ -416,7 +508,7 @@ enum PhotoLibrary {
             allowNetwork: true,
             deliveryMode: .opportunistic,
             timeout: 60
-        )
+        ).image
     }
 
     /// Thread-safe state shared between the Photos callback, the timeout timer,
@@ -457,6 +549,11 @@ enum PhotoLibrary {
         }
     }
 
+    nonisolated private struct ImageFetchOutcome: @unchecked Sendable {
+        let image: PlatformImage?
+        let retryableError: Bool
+    }
+
     nonisolated private static func requestPlatformImage(
         for asset: PHAsset,
         targetSize: CGSize,
@@ -464,7 +561,7 @@ enum PhotoLibrary {
         allowNetwork: Bool,
         deliveryMode: PHImageRequestOptionsDeliveryMode,
         timeout: TimeInterval
-    ) async -> PlatformImage? {
+    ) async -> ImageFetchOutcome {
         let options = PHImageRequestOptions()
         options.isNetworkAccessAllowed = allowNetwork
         options.deliveryMode = deliveryMode
@@ -473,11 +570,11 @@ enum PhotoLibrary {
         options.isSynchronous = false
 
         let manager = PHImageManager.default()
-        let gate = ResumeOnce<PlatformImage>()
+        let gate = ResumeOnce<ImageFetchOutcome>()
         let state = ImageRequestState()
         let assetID = asset.localIdentifier
 
-        return await withTaskCancellationHandler {
+        let result = await withTaskCancellationHandler {
             await withCheckedContinuation { continuation in
                 gate.hold(continuation)
                 let requestID = manager.requestImage(
@@ -496,13 +593,16 @@ enum PhotoLibrary {
                     let cancelled = (info?[PHImageCancelledKey] as? Bool) ?? false
                     let failed = info?[PHImageErrorKey] != nil
                     guard !degraded || cancelled || failed else { return }
-                    gate.finish(best)
+                    gate.finish(ImageFetchOutcome(
+                        image: best,
+                        retryableError: allowNetwork && failed && !cancelled
+                    ))
                 }
                 state.setRequestID(requestID, manager: manager)
 
                 DispatchQueue.global().asyncAfter(deadline: .now() + timeout) {
                     state.cancel(manager: manager)
-                    if gate.finish(state.latestImage) {
+                    if gate.finish(ImageFetchOutcome(image: state.latestImage, retryableError: false)) {
                         print("DupeRemover: image request timed out for asset \(assetID)")
                     }
                 }
@@ -511,6 +611,7 @@ enum PhotoLibrary {
             state.cancel(manager: manager)
             gate.finish(nil)
         }
+        return result ?? ImageFetchOutcome(image: nil, retryableError: false)
     }
 
     // MARK: Deletion

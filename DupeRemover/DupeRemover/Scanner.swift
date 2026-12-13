@@ -284,6 +284,7 @@ final class ScanViewModel: ObservableObject {
     /// Counting the photos in every album takes seconds on a large library, and an
     /// empty scope sheet in the meantime reads as "you have no albums".
     @Published private(set) var isLoadingAlbums = false
+    private var hasLoadedAlbums = false
     @Published private(set) var personalCount = 0
     @Published private(set) var sharedCount = 0
 
@@ -330,9 +331,17 @@ final class ScanViewModel: ObservableObject {
 
     func refreshAuthStatus() {
         authStatus = PhotoLibrary.authorizationStatus
+        if hasFullOrLimitedAccess {
+            if !hasLoadedAlbums && !isLoadingAlbums {
+                Task { await loadAlbums() }
+            }
+        } else {
+            hasLoadedAlbums = false
+        }
     }
 
     func loadAlbums() async {
+        guard !isLoadingAlbums else { return }
         isLoadingAlbums = true
         defer { isLoadingAlbums = false }
         let loaded = await Task.detached(priority: .userInitiated) {
@@ -341,6 +350,7 @@ final class ScanViewModel: ObservableObject {
         albums = loaded.albums
         personalCount = loaded.counts.personal
         sharedCount = loaded.counts.shared
+        hasLoadedAlbums = true
     }
 
     /// What the scope button reads. Albums are looked up by id so the title can
@@ -679,9 +689,11 @@ final class ScanViewModel: ObservableObject {
                 var done = 0
                 let analyzeStart = Date()
                 // Vision saturates the Neural Engine with very few concurrent
-                // requests, so cap parallelism. Beyond ~4 we just multiply image
-                // request contention without speeding up inference.
-                await withTaskGroupLimited(items: missing, maxConcurrent: 4) { i -> (Int, ArchivedPrint?) in
+                // requests, so cap parallelism. When fetching from iCloud (especially
+                // Shared Albums), keep concurrency gentler (2) to avoid Apple's
+                // Shared Stream rate-limiting (CloudPhotoLibraryErrorDomain Code=81).
+                let concurrency = allowPreviewDownload ? 2 : 4
+                await withTaskGroupLimited(items: missing, maxConcurrent: concurrency) { i -> (Int, ArchivedPrint?) in
                     if Task.isCancelled { return (i, nil) }
                     guard let cg = await visionImage(for: allAssets[i], allowNetwork: allowPreviewDownload),
                           let obs = await computeFeaturePrintOffPool(from: cg),

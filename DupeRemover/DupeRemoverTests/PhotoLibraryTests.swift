@@ -63,6 +63,21 @@ struct PhotoLibraryTests {
             NSSortDescriptor(key: "creationDate", ascending: false)
         ])
     }
+
+    @Test("smart albums order Recents and Favorites ahead of media types")
+    func smartAlbumOrderAndSymbols() {
+        let recents = PhotoLibrary.smartAlbumMetadata(for: .smartAlbumUserLibrary)
+        let favorites = PhotoLibrary.smartAlbumMetadata(for: .smartAlbumFavorites)
+        let screenshots = PhotoLibrary.smartAlbumMetadata(for: .smartAlbumScreenshots)
+        let unknown = PhotoLibrary.smartAlbumMetadata(for: .smartAlbumGeneric)
+
+        #expect(recents.order < favorites.order)
+        #expect(favorites.order < screenshots.order)
+        #expect(screenshots.order < unknown.order)
+        #expect(!recents.symbol.isEmpty)
+        #expect(!favorites.symbol.isEmpty)
+        #expect(!screenshots.symbol.isEmpty)
+    }
 }
 
 /// The gate that stops a hash request from hanging the scan forever. A real hang

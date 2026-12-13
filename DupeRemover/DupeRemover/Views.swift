@@ -679,7 +679,7 @@ struct PermissionView: View {
         guard let url = URL(string: UIApplication.openSettingsURLString) else { return }
         UIApplication.shared.open(url)
         #else
-        guard let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Photos")
+        guard let url = URL(string: "x-apple.systempreferences:com.apple.settings.PrivacySecurity.extension?Privacy_Photos")
         else { return }
         NSWorkspace.shared.open(url)
         #endif
@@ -696,60 +696,129 @@ struct AlbumPickerSheet: View {
     let scope: ScanScope
     let onSelect: (ScanScope) -> Void
     @Environment(\.dismiss) private var dismiss
+    @State private var searchText = ""
 
     /// Splitting by source only means anything in a library that holds both. A Mac
     /// on an iCloud Shared Library is all shared, a plain iPhone is all personal —
     /// either way the extra rows would just restate "Entire library".
     private var isMixedLibrary: Bool { personalCount > 0 && sharedCount > 0 }
 
+    private var query: String {
+        searchText.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private func filtered(_ kind: AlbumKind) -> [AlbumOption] {
+        albums.filter { album in
+            album.kind == kind &&
+            (query.isEmpty || album.title.localizedCaseInsensitiveContains(query))
+        }
+    }
+
     var body: some View {
+        let smartAlbums = filtered(.smart)
+        let userAlbums = filtered(.user)
+        let sharedAlbums = filtered(.shared)
+        let hasNoSearchMatches = !query.isEmpty
+            && smartAlbums.isEmpty && userAlbums.isEmpty && sharedAlbums.isEmpty
+
         NavigationStack {
-            List {
-                Section {
-                    row(title: "Entire library",
-                        count: isMixedLibrary ? personalCount + sharedCount : nil,
-                        isSelected: scope == .entireLibrary) {
-                        onSelect(.entireLibrary); dismiss()
-                    }
-                    if isMixedLibrary {
-                        row(title: "Personal library", count: personalCount,
-                            isSelected: scope == .personal) {
-                            onSelect(.personal); dismiss()
-                        }
-                        row(title: "Shared library", count: sharedCount,
-                            isSelected: scope == .shared) {
-                            onSelect(.shared); dismiss()
-                        }
-                    }
+            VStack(spacing: 0) {
+                #if os(macOS)
+                if !albums.isEmpty {
+                    macSearchField
+                    Divider()
                 }
-                if isLoading {
-                    Section("Albums") {
-                        HStack(spacing: 8) {
-                            ProgressView()
-                                .controlSize(.small)
-                            Text("Counting your albums…")
-                                .foregroundStyle(.secondary)
-                        }
-                    }
-                } else if !albums.isEmpty {
-                    Section {
-                        ForEach(albums) { album in
-                            row(title: album.title, count: album.count,
-                                isShared: album.isShared,
-                                thumbnailAssetID: album.keyAssetID,
-                                isSelected: scope == .album(album.id)) {
-                                onSelect(.album(album.id)); dismiss()
+                #endif
+
+                List {
+                    if query.isEmpty {
+                        Section("Library") {
+                            row(title: "Entire library",
+                                count: isMixedLibrary ? personalCount + sharedCount : nil,
+                                symbolName: "photo.on.rectangle.angled",
+                                isSelected: scope == .entireLibrary) {
+                                onSelect(.entireLibrary); dismiss()
+                            }
+                            if isMixedLibrary {
+                                row(title: "Personal library", count: personalCount,
+                                    symbolName: "person",
+                                    isSelected: scope == .personal) {
+                                    onSelect(.personal); dismiss()
+                                }
+                                row(title: "Shared library", count: sharedCount,
+                                    symbolName: "person.2",
+                                    isSelected: scope == .shared) {
+                                    onSelect(.shared); dismiss()
+                                }
                             }
                         }
-                    } header: {
-                        Text("Albums")
-                    } footer: {
-                        if albums.contains(where: \.isShared) {
-                            Label("Shared albums hold other people's photos too.",
-                                  systemImage: "person.2")
+                    }
+
+                    if isLoading {
+                        Section("Albums") {
+                            HStack(spacing: 8) {
+                                ProgressView()
+                                    .controlSize(.small)
+                                Text("Counting your albums…")
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+                    } else {
+                        if !smartAlbums.isEmpty {
+                            Section("Smart Albums") {
+                                ForEach(smartAlbums) { album in
+                                    row(title: album.title, count: album.count,
+                                        symbolName: album.symbolName ?? "photo.on.rectangle",
+                                        isSelected: scope == .album(album.id)) {
+                                        onSelect(.album(album.id)); dismiss()
+                                    }
+                                }
+                            }
+                        }
+
+                        if !userAlbums.isEmpty {
+                            Section("My Albums") {
+                                ForEach(userAlbums) { album in
+                                    row(title: album.title, count: album.count,
+                                        symbolName: "photo.on.rectangle",
+                                        thumbnailAssetID: album.keyAssetID,
+                                        isSelected: scope == .album(album.id)) {
+                                        onSelect(.album(album.id)); dismiss()
+                                    }
+                                }
+                            }
+                        }
+
+                        if !sharedAlbums.isEmpty {
+                            Section {
+                                ForEach(sharedAlbums) { album in
+                                    row(title: album.title, count: album.count,
+                                        isShared: true,
+                                        symbolName: "person.2",
+                                        thumbnailAssetID: album.keyAssetID,
+                                        isSelected: scope == .album(album.id)) {
+                                        onSelect(.album(album.id)); dismiss()
+                                    }
+                                }
+                            } header: {
+                                Text("Shared Albums")
+                            } footer: {
+                                Label("You can scan shared albums to find duplicates, but Apple Photos doesn't allow third-party apps to delete photos from them.",
+                                      systemImage: "person.2")
+                            }
                         }
                     }
                 }
+                .overlay {
+                    if hasNoSearchMatches {
+                        ContentUnavailableView.search(text: query)
+                    }
+                }
+                #if os(iOS)
+                .searchable(text: $searchText,
+                            placement: .navigationBarDrawer(displayMode: .always),
+                            prompt: "Search albums")
+                #endif
             }
             .navigationTitle("Scan scope")
             .inlineNavigationTitle()
@@ -760,17 +829,53 @@ struct AlbumPickerSheet: View {
             }
         }
         #if os(macOS)
-        .frame(minWidth: 320, minHeight: 420)
+        .frame(minWidth: 380, minHeight: 480)
         #endif
     }
 
+    #if os(macOS)
+    private var macSearchField: some View {
+        HStack(spacing: 6) {
+            Image(systemName: "magnifyingglass")
+                .foregroundStyle(.secondary)
+            TextField("Search albums", text: $searchText)
+                .textFieldStyle(.plain)
+            if !searchText.isEmpty {
+                Button {
+                    searchText = ""
+                } label: {
+                    Image(systemName: "xmark.circle.fill")
+                        .foregroundStyle(.secondary)
+                }
+                .buttonStyle(.plain)
+                .help("Clear search")
+            }
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 6)
+        .background(Color.secondary.opacity(0.1), in: RoundedRectangle(cornerRadius: 8))
+        .padding(.horizontal, 14)
+        .padding(.vertical, 8)
+    }
+    #endif
+
     private func row(title: String, count: Int?, isShared: Bool = false,
+                     symbolName: String? = nil,
                      thumbnailAssetID: String? = nil,
                      isSelected: Bool, action: @escaping () -> Void) -> some View {
         Button(action: action) {
             HStack(spacing: 10) {
                 if let thumbnailAssetID {
                     AlbumThumbnail(assetID: thumbnailAssetID)
+                } else if let symbolName {
+                    ZStack {
+                        RoundedRectangle(cornerRadius: 6)
+                            .fill(Color.accentColor.opacity(0.12))
+                        Image(systemName: symbolName)
+                            .font(.system(size: 14, weight: .medium))
+                            .foregroundStyle(.tint)
+                    }
+                    .frame(width: 32, height: 32)
                 }
                 Text(title).foregroundStyle(.primary)
                 if isShared {

@@ -92,7 +92,7 @@ struct ContentView: View {
                 .padding(.vertical, 8)
             Divider()
             results
-            if !vm.groups.isEmpty {
+            if showingResults {
                 Divider()
                 statusBar
             }
@@ -114,6 +114,9 @@ struct ContentView: View {
         }
         .onChange(of: vm.scanSource) { _, source in
             applyDefaultMatchMode(for: source)
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            vm.refreshAuthStatus()
         }
         .sheet(isPresented: $showingAlbumPicker) { albumPicker }
         .sheet(item: $comparingGroup) { group in
@@ -258,7 +261,7 @@ struct ContentView: View {
 
     var results: some View {
         ZStack {
-            if vm.scanSource == .photosLibrary && !vm.hasFullOrLimitedAccess {
+            if isBlockedOnPhotoAccess {
                 PermissionView(status: vm.authStatus) {
                     Task { await vm.requestAccess() }
                 }
@@ -383,6 +386,14 @@ struct ContentView: View {
         case (.photosLibrary, true):
             return "Finds exact duplicates and similar shots on this \(deviceWord), including iCloud photos via local previews."
         }
+    }
+
+    private var isBlockedOnPhotoAccess: Bool {
+        vm.scanSource == .photosLibrary && !vm.hasFullOrLimitedAccess
+    }
+
+    private var showingResults: Bool {
+        !isBlockedOnPhotoAccess && !vm.isScanning && !vm.groups.isEmpty
     }
 
     private var hasScannedCurrentSource: Bool {
@@ -581,7 +592,7 @@ extension ContentView {
                             .lineLimit(1)
                     }
                     .buttonStyle(.bordered)
-                    .disabled(vm.isScanning)
+                    .disabled(vm.isScanning || !vm.hasFullOrLimitedAccess)
                     .transition(.opacity.combined(with: .scale(scale: 0.94)))
                 }
 
@@ -616,7 +627,8 @@ extension ContentView {
                         .contentTransition(.opacity)
                 }
                 .buttonStyle(.borderedProminent)
-                .disabled(vm.isScanning)
+                .disabled(vm.isScanning
+                          || (vm.scanSource == .photosLibrary && !vm.hasFullOrLimitedAccess))
             }
             .animation(.snappy(duration: 0.22), value: vm.scanSource)
 
@@ -646,9 +658,10 @@ extension ContentView {
         .padding(.vertical, 10)
     }
 
+    @ViewBuilder
     private var bottomBar: some View {
-        VStack(spacing: 14) {
-            if !vm.groups.isEmpty {
+        if showingResults {
+            VStack(spacing: 14) {
                 HStack {
                     Button("Select all but first") {
                         vm.selectAllButFirstInEveryGroup()
@@ -662,37 +675,37 @@ extension ContentView {
                         .font(.callout)
                         .padding(.vertical, 6)
                         .contentShape(Rectangle())
-                        .disabled(vm.selected.isEmpty)
+                        .disabled(vm.selected.isEmpty || vm.isScanning)
+                }
+                Button(role: .destructive) {
+                    showingDeleteConfirm = true
+                } label: {
+                    Label("Delete \(vm.selected.count) photo\(vm.selected.count == 1 ? "" : "s")",
+                          systemImage: "trash")
+                        .frame(maxWidth: .infinity)
+                }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.large)
+                .tint(.red)
+                .disabled(vm.selected.isEmpty || vm.isScanning)
+                .confirmationDialog(
+                    "Delete \(vm.selected.count) photo\(vm.selected.count == 1 ? "" : "s")?",
+                    isPresented: $showingDeleteConfirm,
+                    titleVisibility: .visible
+                ) {
+                    Button("Delete \(vm.selected.count)", role: .destructive) {
+                        Task { await vm.deleteSelected() }
+                    }
+                    Button("Cancel", role: .cancel) { }
+                } message: {
+                    Text("Library photos stay in Recently Deleted for about 30 days; picked files go to the Trash.")
                 }
             }
-            Button(role: .destructive) {
-                showingDeleteConfirm = true
-            } label: {
-                Label("Delete \(vm.selected.count) photo\(vm.selected.count == 1 ? "" : "s")",
-                      systemImage: "trash")
-                    .frame(maxWidth: .infinity)
-            }
-            .buttonStyle(.borderedProminent)
-            .controlSize(.large)
-            .tint(.red)
-            .disabled(vm.selected.isEmpty || vm.isScanning)
-            .confirmationDialog(
-                "Delete \(vm.selected.count) photo\(vm.selected.count == 1 ? "" : "s")?",
-                isPresented: $showingDeleteConfirm,
-                titleVisibility: .visible
-            ) {
-                Button("Delete \(vm.selected.count)", role: .destructive) {
-                    Task { await vm.deleteSelected() }
-                }
-                Button("Cancel", role: .cancel) { }
-            } message: {
-                Text("Library photos stay in Recently Deleted for about 30 days; picked files go to the Trash.")
-            }
+            .padding(.horizontal)
+            .padding(.vertical, 12)
+            .background(.bar)
+            .transition(.move(edge: .bottom).combined(with: .opacity))
         }
-        .padding(.horizontal)
-        .padding(.vertical, 12)
-        .background(.bar)
-        .opacity(vm.groups.isEmpty ? 0 : 1)
     }
 }
 #endif
@@ -713,7 +726,7 @@ extension ContentView {
                     Label(vm.scopeTitle, systemImage: "rectangle.stack")
                         .lineLimit(1)
                 }
-                .disabled(vm.isScanning)
+                .disabled(vm.isScanning || !vm.hasFullOrLimitedAccess)
                 .help("Choose which photos to scan")
             }
 
@@ -741,11 +754,16 @@ extension ContentView {
             cacheMenu
                 .help("Cache options")
 
-            if !vm.groups.isEmpty {
+            if showingResults {
                 Button(role: .destructive) {
                     Task { await vm.deleteSelected() }
                 } label: {
-                    Label("Move \(vm.selected.count) to Trash", systemImage: "trash")
+                    Label(
+                        vm.lastScannedSource == .photosLibrary
+                            ? "Delete \(vm.selected.count) photo\(vm.selected.count == 1 ? "" : "s")"
+                            : "Move \(vm.selected.count) to Trash",
+                        systemImage: "trash"
+                    )
                 }
                 .disabled(vm.selected.isEmpty || vm.isScanning)
                 .keyboardShortcut(.delete)
@@ -795,7 +813,7 @@ extension ContentView {
 
             Spacer(minLength: 8)
 
-            if !vm.groups.isEmpty {
+            if showingResults {
                 Button("Select all but first") {
                     vm.selectAllButFirstInEveryGroup()
                 }
@@ -806,13 +824,13 @@ extension ContentView {
                 Button("Clear selection") {
                     vm.clearSelection()
                 }
-                .disabled(vm.selected.isEmpty)
+                .disabled(vm.selected.isEmpty || vm.isScanning)
                 .fixedSize()
                 .transition(.opacity)
             }
         }
         .animation(.snappy(duration: 0.2), value: vm.matchSimilar)
-        .animation(.snappy(duration: 0.2), value: vm.groups.isEmpty)
+        .animation(.snappy(duration: 0.2), value: showingResults)
     }
 
     var statusBar: some View {
