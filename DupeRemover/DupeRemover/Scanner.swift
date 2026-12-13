@@ -330,7 +330,10 @@ final class ScanViewModel: ObservableObject {
     }
 
     func refreshAuthStatus() {
-        authStatus = PhotoLibrary.authorizationStatus
+        let current = PhotoLibrary.authorizationStatus
+        if authStatus != current {
+            authStatus = current
+        }
         if hasFullOrLimitedAccess {
             if !hasLoadedAlbums && !isLoadingAlbums {
                 Task { await loadAlbums() }

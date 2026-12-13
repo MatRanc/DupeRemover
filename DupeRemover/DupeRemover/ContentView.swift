@@ -40,13 +40,11 @@ struct ContentView: View {
         .task {
             applyDefaultMatchMode(for: vm.scanSource)
             vm.refreshAuthStatus()
-            if vm.hasFullOrLimitedAccess { await vm.loadAlbums() }
-        }
-        .onChange(of: vm.scanSource) { _, source in
-            applyDefaultMatchMode(for: source)
         }
         .onChange(of: scenePhase) { _, phase in
-            if phase == .active { vm.refreshAuthStatus() }
+            if phase == .active {
+                Task { @MainActor in vm.refreshAuthStatus() }
+            }
         }
         .sheet(isPresented: $showingMatchInfo) { MatchInfoSheet() }
         .sheet(isPresented: $showingAbout) { AboutSheet() }
@@ -110,13 +108,9 @@ struct ContentView: View {
         .task {
             applyDefaultMatchMode(for: vm.scanSource)
             vm.refreshAuthStatus()
-            if vm.hasFullOrLimitedAccess { await vm.loadAlbums() }
-        }
-        .onChange(of: vm.scanSource) { _, source in
-            applyDefaultMatchMode(for: source)
         }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
-            vm.refreshAuthStatus()
+            Task { @MainActor in vm.refreshAuthStatus() }
         }
         .sheet(isPresented: $showingAlbumPicker) { albumPicker }
         .sheet(item: $comparingGroup) { group in
@@ -160,13 +154,24 @@ struct ContentView: View {
     // MARK: Shared controls
 
     var sourcePicker: some View {
-        Picker("Scan", selection: $vm.scanSource) {
+        Picker("Scan", selection: sourceBinding) {
             Text("Photos Library").tag(ScanSource.photosLibrary)
             Text("Local Folder").tag(ScanSource.folder)
         }
         .pickerStyle(.segmented)
         .labelsHidden()
         .disabled(vm.isScanning)
+    }
+
+    private var sourceBinding: Binding<ScanSource> {
+        Binding(
+            get: { vm.scanSource },
+            set: { next in
+                guard next != vm.scanSource else { return }
+                vm.scanSource = next
+                applyDefaultMatchMode(for: next)
+            }
+        )
     }
 
     var matchModePicker: some View {
@@ -193,7 +198,10 @@ struct ContentView: View {
     /// work on the first click; Local Folder defaults to fast Exact only.
     private func applyDefaultMatchMode(for source: ScanSource) {
         guard !userTouchedMatchMode, !vm.hasScanned else { return }
-        vm.matchSimilar = (source == .photosLibrary)
+        let target = (source == .photosLibrary)
+        if vm.matchSimilar != target {
+            vm.matchSimilar = target
+        }
     }
 
     /// The slider reads as "how alike two photos must look", which is the way
@@ -283,31 +291,34 @@ struct ContentView: View {
                             .multilineTextAlignment(.center)
                             .padding(.horizontal, 40)
                     } else if !hasScannedCurrentSource {
-                        Image(systemName: vm.scanSource == .folder ? "folder" : "photo.on.rectangle.angled")
-                            .font(.system(size: 48))
-                            .foregroundStyle(.tertiary)
-                            .contentTransition(.symbolEffect(.replace))
-                        Text(vm.scanSource == .folder ? "Find duplicate photos" : "Scan your Photos Library")
-                            .font(.title3.weight(.medium))
-                        Text(welcomeSubtitle)
-                            .font(.callout)
-                            .foregroundStyle(.secondary)
-                            .multilineTextAlignment(.center)
-                            .frame(maxWidth: 420)
-                            .padding(.horizontal, 32)
-                            .contentTransition(.opacity)
-                            .animation(.easeInOut(duration: 0.15), value: vm.matchSimilar)
-                        Button(action: startScan) {
-                            Label(
-                                vm.scanSource == .folder
-                                    ? "Choose folder…"
-                                    : (vm.scope == .entireLibrary ? "Scan Photos Library" : "Scan \(vm.scopeTitle)"),
-                                systemImage: vm.scanSource == .folder ? "folder" : "sparkle.magnifyingglass"
-                            )
+                        VStack(spacing: 12) {
+                            Image(systemName: vm.scanSource == .folder ? "folder" : "photo.on.rectangle.angled")
+                                .font(.system(size: 48))
+                                .foregroundStyle(.tertiary)
+                            Text(vm.scanSource == .folder ? "Find duplicate photos" : "Scan your Photos Library")
+                                .font(.title3.weight(.medium))
+                            Text(welcomeSubtitle)
+                                .font(.callout)
+                                .foregroundStyle(.secondary)
+                                .multilineTextAlignment(.center)
+                                .frame(maxWidth: 420)
+                                .padding(.horizontal, 32)
+                                .contentTransition(.opacity)
+                                .animation(.easeInOut(duration: 0.15), value: vm.matchSimilar)
+                            Button(action: startScan) {
+                                Label(
+                                    vm.scanSource == .folder
+                                        ? "Choose folder…"
+                                        : (vm.scope == .entireLibrary ? "Scan Photos Library" : "Scan \(vm.scopeTitle)"),
+                                    systemImage: vm.scanSource == .folder ? "folder" : "sparkle.magnifyingglass"
+                                )
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .controlSize(.large)
+                            .padding(.top, 4)
                         }
-                        .buttonStyle(.borderedProminent)
-                        .controlSize(.large)
-                        .padding(.top, 4)
+                        .id(vm.scanSource)
+                        .transition(.opacity)
                     } else {
                         Image(systemName: "photo.on.rectangle.angled")
                             .font(.system(size: 52))
