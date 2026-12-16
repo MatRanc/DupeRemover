@@ -51,7 +51,7 @@ One app, one codebase, both platforms. Everything runs locally on your device. N
 
 ### Tests
 
-47 tests run against generated dummy photos, no fixtures to check in, and the
+87 tests run against generated dummy photos, no fixtures to check in, and the
 same suite runs on both platforms:
 
 ```sh
