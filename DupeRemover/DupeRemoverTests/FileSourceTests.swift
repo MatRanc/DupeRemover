@@ -1,4 +1,5 @@
 import Foundation
+import ImageIO
 import Testing
 @testable import DupeRemover
 
@@ -24,6 +25,72 @@ struct FileSourceTests {
         #expect(items.contains { $0.name == "b.JPG" })      // extension match is case-insensitive
         #expect(!items.contains { $0.name == "notes.txt" })
         #expect(!items.contains { $0.name == ".hidden.png" })
+    }
+
+    @Test("a RAW and the JPEG beside it are one photo; anything less clear stays apart")
+    func rawPairs() throws {
+        let dir = TestImages.tempDir("raw")
+        func file(_ name: String, _ size: Int) throws {
+            try Data(repeating: 7, count: size).write(to: dir.appendingPathComponent(name))
+        }
+        try file("IMG_1.JPG", 10); try file("IMG_1.CR3", 100)     // a pair
+        try file("IMG_2.NEF", 50)                                 // RAW only
+        try file("IMG_3.jpg", 5); try file("IMG_3.png", 6)        // no RAW
+        try file("IMG_4.jpg", 5); try file("IMG_4.dng", 6); try file("IMG_4.heic", 7)   // which one?
+        try file("IMG_5.jpe", 5); try file("IMG_5.arw", 6); try file("IMG_5.tif", 7)    // a pair and an export
+
+        let items = FileSource.enumerate([dir])
+        #expect(Set(items.map(\.displayName)) == [
+            "IMG_1.JPG + RAW", "IMG_2.NEF", "IMG_3.jpg", "IMG_3.png",
+            "IMG_4.jpg", "IMG_4.dng", "IMG_4.heic", "IMG_5.jpe + RAW", "IMG_5.tif"])
+        let pair = try #require(items.first { $0.name == "IMG_1.JPG" })
+        #expect(pair.byteSize == 110)
+        #expect(pair.token == 10)       // still collides with a copy of the JPEG
+        #expect(FileSource.isUnchanged(pair, at: try #require(pair.localURL)))
+        try file("IMG_1.CR3", 101)
+        #expect(!FileSource.isUnchanged(pair, at: try #require(pair.localURL)))
+    }
+
+    @MainActor
+    @Test("a RAW taken at another time is a photo of its own")
+    func unrelatedRaw() async throws {
+        let dir = TestImages.tempDir("unrelated")
+        let source = try #require(CGImageSourceCreateWithURL(
+            TestImages.write(.beach, to: TestImages.tempDir("unrelated-source"), named: "source.png") as CFURL, nil))
+        func shot(_ name: String, taken: String) throws {
+            let out = try #require(CGImageDestinationCreateWithURL(
+                dir.appendingPathComponent(name) as CFURL, "public.jpeg" as CFString, 1, nil))
+            CGImageDestinationAddImageFromSource(out, source, 0, [
+                kCGImagePropertyExifDictionary: [kCGImagePropertyExifDateTimeOriginal: taken],
+            ] as CFDictionary)
+            #expect(CGImageDestinationFinalize(out))
+        }
+        try shot("same.jpg", taken: "2025:07:27 15:18:57"); try shot("same.dng", taken: "2025:07:27 15:18:57")
+        try shot("other.jpg", taken: "2023:03:03 10:00:00"); try shot("other.dng", taken: "2024:01:02 09:00:00")
+        let files = FileManager.default
+        try files.copyItem(at: dir.appendingPathComponent("other.jpg"), to: dir.appendingPathComponent("copy.jpg"))
+
+        let items = FileSource.enumerate([dir])
+        let same = try #require(items.first { $0.name == "same.jpg" })
+        let other = try #require(items.first { $0.name == "other.jpg" })
+        #expect(same.raw != nil && other.raw != nil)
+        #expect(FileSource.splittingUnrelatedRaw(same) == [same])
+        let parts = FileSource.splittingUnrelatedRaw(other)
+        #expect(parts.map(\.name) == ["other.jpg", "other.dng"])
+        #expect(parts.allSatisfy { $0.raw == nil && $0.byteSize == $0.token })
+
+        // So the JPEG still matches its copy, and the RAW is counted.
+        let vm = ScanViewModel(cacheDirectory: TestImages.tempDir("cache-unrelated"))
+        await vm.scanFolders([dir])
+        #expect(vm.lastScannedCount == 4)
+        #expect(vm.groups.map { Set($0.items.map(\.name)) } == [["other.jpg", "copy.jpg"]])
+        #expect(vm.groups.first?.mode == .identical)
+    }
+
+    @Test("a file that can't be read to the end has no hash")
+    func readErrorHasNoHash() {
+        // A folder opens like a file, then fails on the first read.
+        #expect(FileSource.sha256(of: TestImages.tempDir("unreadable")) == nil)
     }
 
     @Test("scanning several folders at once returns all of them")

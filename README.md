@@ -27,13 +27,14 @@ One app, one codebase, both platforms. Everything runs locally on your device. N
 - **Two scan sources**, scan your Photos library (entire library, personal only, shared only, or a single album) or a local folder you pick yourself. Both work on macOS and iOS.
 - **Identical detection**, byte-for-byte SHA-256 comparison. Catches the same file copied, renamed, or moved between folders.
 - **Similar detection**, uses Apple's on-device Vision framework to compare what photos look like, not how they're stored. Catches re-exported JPEGs, light edits, the same shot at different resolutions, screenshots of the same image.
+- **RAW files**, folder scans read RAW from most cameras, plus JPEG, HEIC, PNG, TIFF, AVIF, JPEG XL and more. A RAW and a JPEG or HEIC with the same name count as one photo: listed, kept and deleted together.
 - **Loose to Strict slider**, tune how alike two photos have to look before they're grouped (60–95%, remembered across launches; 80% is a good default).
 - **Side-by-side Compare with synced zoom**, compare photos in any group side by side on macOS/iPadOS or stacked on iPhone, zoom up to 500% in sync to check fine detail, and pick Keep or Trash right there.
 - **Progress, ETA, and Cancel**, per-step progress while scanning, with a Cancel button on screen for every phase.
 - **Photo info panel**, dimensions, file size, and created/modified dates (to the second) for any result, plus which shared album an iCloud photo came from.
 - **Honest about iCloud-only photos**, normal scans stay 100% offline using local previews, show how many photos are in iCloud only (`X of Y`), and offer an opt-in confirmation to ask Apple Photos to fetch missing previews when needed.
 - **Smart caching**, hashes and feature prints are cached on disk so repeat scans are fast. The cache is an append-only log: it survives being killed mid-scan and doesn't blow up memory on large libraries. Caches written by the older macOS or iOS apps are migrated automatically.
-- **One-click cleanup**, "Select all but first" picks one keeper per group; the rest go on the next click.
+- **One-click cleanup**, "Select all extras" keeps the oldest, newest, largest, or smallest photo and selects the rest, in every group at once. Each group has its own "Select extras" too.
 - **Nothing is permanently deleted**, local files go to the Trash, Photos assets go to Recently Deleted.
 - **Private by design**, fully on-device, no network entitlements, no analytics.
 

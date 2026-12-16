@@ -197,7 +197,7 @@ nonisolated func sha256(of item: ScanItem) async -> String? {
 /// The downscaled image handed to Vision, same target size from either source.
 nonisolated func visionImage(for item: ScanItem, allowNetwork: Bool = false) async -> CGImage? {
     switch item.source {
-    case .file(let url): return FileSource.cgImage(at: url, maxPixel: visionInputPixel)
+    case .file(let url): return FileSource.cgImage(at: url, maxPixel: visionInputPixel, forMatching: true)
     case .asset(let id): return await PhotoLibrary.cgImage(
         forAssetID: id,
         maxPixel: visionInputPixel,
@@ -562,9 +562,35 @@ final class ScanViewModel: ObservableObject {
         statusText = "Scan cancelled."
     }
 
+    /// Checks RAW + JPEG pairs before anything is matched, but only those that could end up
+    /// in a group: any of them when looking for similar photos, otherwise the ones where
+    /// either file is the same size as another.
+    private func splittingUnrelatedRaws(_ items: [ScanItem]) async -> [ScanItem] {
+        var sizes: [Int64: Int] = [:]
+        for item in items where item.localURL != nil {
+            sizes[item.token, default: 0] += 1
+            if let raw = item.raw { sizes[raw.byteSize, default: 0] += 1 }
+        }
+        let suspects = items.indices.filter { i in
+            guard let raw = items[i].raw else { return false }
+            return matchSimilar || sizes[items[i].token, default: 0] > 1 || sizes[raw.byteSize, default: 0] > 1
+        }
+        guard !suspects.isEmpty else { return items }
+        statusText = "Checking \(suspects.count) RAW files…"
+        var split: [Int: [ScanItem]] = [:]
+        await withTaskGroupLimited(items: suspects, maxConcurrent: 4) { i in
+            (i, Task.isCancelled ? [items[i]] : FileSource.splittingUnrelatedRaw(items[i]))
+        } onResult: { i, parts in
+            split[i] = parts
+        }
+        return items.indices.flatMap { split[$0] ?? [items[$0]] }
+    }
+
     /// Internal rather than private only so the tests can hand it items an
     /// iCloud-optimised library would produce, which no folder scan can fake.
-    func runScan(_ allAssets: [ScanItem], allowPreviewDownload: Bool = false) async {
+    func runScan(_ found: [ScanItem], allowPreviewDownload: Bool = false) async {
+        let allAssets = await splittingUnrelatedRaws(found)
+        guard !Task.isCancelled else { return finishCancelled() }
         let totalSteps = self.totalSteps
         func beginStep(_ n: Int, _ name: String) {
             stepText = "Step \(n) of \(totalSteps) · \(name)"
@@ -656,7 +682,33 @@ final class ScanViewModel: ObservableObject {
         guard !Task.isCancelled else { return finishCancelled() }
 
         var byHash: [String: [Int]] = [:]
+        // Told apart here rather than in the cache, which holds the plain hash.
+        for (i, h) in hashByIndex { hashByIndex[i] = h + allAssets[i].companionKey }
         for (i, h) in hashByIndex { byHash[h, default: []].append(i) }
+
+        // Same JPEG, and a RAW of the same size beside it: many cameras write every RAW
+        // at one size, so only reading them can tell whether they match.
+        let pairs = byHash.values.filter { $0.count > 1 }.joined().filter { allAssets[$0].raw != nil }
+        if !pairs.isEmpty {
+            statusText = "Comparing \(pairs.count) RAW files…"
+            let cache = self.cache
+            await withTaskGroupLimited(items: pairs, maxConcurrent: 4) { i -> (Int, String?) in
+                guard !Task.isCancelled, let raw = allAssets[i].raw else { return (i, nil) }
+                let id = raw.url.path
+                if let known = await cache.get(id: id, mtime: raw.mtime, token: raw.byteSize)?.sha256 {
+                    return (i, known)
+                }
+                guard let hash = FileSource.sha256(of: raw.url) else { return (i, nil) }
+                await cache.setHash(id: id, mtime: raw.mtime, token: raw.byteSize, sha256: hash)
+                return (i, hash)
+            } onResult: { i, rawHash in
+                // An unreadable RAW matches nothing.
+                hashByIndex[i]? += rawHash ?? allAssets[i].id
+            }
+            await cache.flushNow()
+            guard !Task.isCancelled else { return finishCancelled() }
+            byHash = Dictionary(grouping: hashByIndex.keys) { hashByIndex[$0] ?? "" }
+        }
         for (_, idxs) in byHash where idxs.count > 1 {
             for k in 1..<idxs.count { uf.union(idxs[0], idxs[k]) }
         }
@@ -878,7 +930,8 @@ final class ScanViewModel: ObservableObject {
             var parts: [String] = []
             if identicalCount > 0 { parts.append("\(identicalCount) identical") }
             if similarCount > 0 { parts.append("\(similarCount) similar") }
-            statusText = "\(parts.joined(separator: " · ")) groups · \(dupCount) extras of \(allAssets.count) photos."
+            let groupWord = identicalCount + similarCount == 1 ? "group" : "groups"
+            statusText = "\(parts.joined(separator: " · ")) \(groupWord) · \(dupCount) extra\(dupCount == 1 ? "" : "s") of \(allAssets.count) photos."
             lastScanClean = false
         }
         scanGeneration += 1
@@ -910,34 +963,80 @@ final class ScanViewModel: ObservableObject {
         if selected.contains(id) { selected.remove(id) } else { selected.insert(id) }
     }
 
-    func selectAllButFirstInEveryGroup() {
-        var next: Set<String> = []
-        for g in groups {
-            for a in g.items.dropFirst() { next.insert(a.id) }
+    /// Selects everything but the photo `rule` keeps, in one group or in all of them.
+    /// Replaces whatever was selected there; a group the rule can't judge ends up
+    /// with nothing selected.
+    func selectExtras(keeping rule: KeepRule, in group: DuplicateGroup? = nil) {
+        var next = group == nil ? [] : selected
+        for g in group.map({ [$0] }) ?? groups {
+            next.subtract(g.items.map(\.id))
+            guard let keeper = g.keeper(for: rule) else { continue }
+            next.formUnion(g.items.map(\.id).filter { $0 != keeper.id })
         }
         selected = next
     }
 
-    func clearSelection() { selected = [] }
+    func keepOnly(_ id: String, in group: DuplicateGroup) {
+        selected = selected.union(group.items.map(\.id)).subtracting([id])
+    }
+
+    func isOnlyKept(_ id: String, in group: DuplicateGroup) -> Bool {
+        group.items.allSatisfy { selected.contains($0.id) != ($0.id == id) }
+    }
+
+    /// "18 selected · 12.4 MB", nil when nothing is. iCloud originals don't report a
+    /// size, so a total that includes any is a minimum.
+    var selectionSummary: String? {
+        guard !selected.isEmpty else { return nil }
+        let sizes = groups.flatMap(\.items).filter { selected.contains($0.id) }.map(\.byteSize)
+        let total = sizes.reduce(0, +)
+        let count = "\(selected.count) selected"
+        guard total > 0 else { return count }
+        return count + (sizes.contains(0) ? " · at least " : " · ") + formatBytes(total)
+    }
+
+    /// Clears one group's selection, or everything.
+    func clearSelection(in group: DuplicateGroup? = nil) {
+        if let group {
+            selected.subtract(group.items.map(\.id))
+        } else {
+            selected = []
+        }
+    }
 
     /// Everything selected goes somewhere recoverable: files to the Trash, assets
     /// to Recently Deleted. Files are trashed one by one so one unwritable file
     /// doesn't cost the user the whole batch.
+    ///
+    /// The scan may be hours old by now, so anything it got wrong since is skipped: see
+    /// `safeToDelete`.
     func deleteSelected() async {
-        let chosen = groups.flatMap { $0.items }.filter { selected.contains($0.id) }
-        guard !chosen.isEmpty else { return }
+        let requested = groups.flatMap { $0.items }.filter { selected.contains($0.id) }
+        guard !requested.isEmpty else { return }
+        // One lookup for every group: asking Photos group by group would stall the app.
+        let assets = groups
+            .filter { $0.items.contains { selected.contains($0.id) } }
+            .flatMap(\.items)
+            .filter { $0.localURL == nil }
+            .map(\.id)
+        let current = assets.isEmpty ? [:] : PhotoLibrary.modificationTimes(ids: assets)
+        let chosen = groups.flatMap { safeToDelete(in: $0, assetTimes: current) }
+        let skipped = requested.count - chosen.count
 
         var trashed: Set<String> = []
         var failed = 0
+        var strandedRaws: [String] = []
+        deleteErrorTitle = nil
+        deleteErrorMessage = nil
 
         for item in chosen {
             guard let url = item.localURL else { continue }
             do {
-                var resulting: NSURL?
-                try FileManager.default.trashItem(at: url, resultingItemURL: &resulting)
+                try FileSource.trash(item, at: url)
                 trashed.insert(item.id)
             } catch {
                 failed += 1
+                if let stranded = error as? FileSource.RawLeftInTrash { strandedRaws.append(stranded.name) }
             }
         }
 
@@ -973,6 +1072,8 @@ final class ScanViewModel: ObservableObject {
                 + (failed > 0 ? " \(failed) could not be deleted." : "")
         } else if failed > 0 {
             statusText = "Couldn't delete \(failed) item\(failed == 1 ? "" : "s")."
+        } else if skipped > 0 {
+            statusText = "Nothing deleted. Scan again to continue."
         } else {
             statusText = "Nothing deleted."
         }
@@ -981,6 +1082,34 @@ final class ScanViewModel: ObservableObject {
             deleteErrorMessage = !assetIDs.isEmpty
                 ? "Apple Photos doesn't allow third-party apps to delete photos from shared albums or items you don't own.\n\nRemove them directly in the Photos app instead."
                 : "Some files couldn't be moved to the Trash because their folder is read-only or protected by the system."
+        }
+        if !strandedRaws.isEmpty {
+            let note = "These RAW files are in the Trash, but their photos are not: \(strandedRaws.joined(separator: ", ")). To keep them, put them back from the Trash."
+            deleteErrorMessage = [deleteErrorMessage, note].compactMap { $0 }.joined(separator: "\n\n")
+        }
+        if skipped > 0 {
+            let reason = "Some photos were changed, moved or deleted after the scan, so deleting these might not leave you a copy. Scan again to see what's there now."
+            deleteErrorTitle = deleteErrorTitle ?? "Skipped \(skipped) Photo\(skipped == 1 ? "" : "s")"
+            deleteErrorMessage = [deleteErrorMessage, reason].compactMap { $0 }.joined(separator: "\n\n")
+        }
+    }
+
+    /// The selected photos in `group` that are still what the scan compared. When some of
+    /// the group was meant to be kept, at least one of those has to be there still, or
+    /// deleting the rest would leave no copy at all. Selecting a whole group is the
+    /// user's own choice and goes through.
+    private func safeToDelete(in group: DuplicateGroup, assetTimes: [String: Double]) -> [ScanItem] {
+        let chosen = group.items.filter { selected.contains($0.id) }
+        guard !chosen.isEmpty else { return [] }
+        let kept = group.items.filter { !selected.contains($0.id) }
+        guard kept.isEmpty || kept.contains(where: { item in
+            item.localURL.map { FileSource.isUnchanged(item, at: $0) } ?? (assetTimes[item.id] == item.mtime)
+        }) else { return [] }
+        return chosen.filter { item in
+            // One that's already gone goes through: nothing is left to lose.
+            guard let url = item.localURL else { return assetTimes[item.id].map { $0 == item.mtime } ?? true }
+            guard FileManager.default.fileExists(atPath: url.path) else { return true }
+            return FileSource.isUnchanged(item, at: url)
         }
     }
 }

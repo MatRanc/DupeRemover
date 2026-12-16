@@ -19,7 +19,7 @@
     display: flex;
     flex-direction: column;
     align-items: center;
-    padding: 108px 140px 0;
+    padding: 130px 140px 0;
     position: relative;
     overflow: hidden;
   }
@@ -29,29 +29,17 @@
     background: linear-gradient(180deg, #F7F8FA 0%, #ECEFF4 100%);
     color: #111318;
   }
-  .frame.light .sub { color: #596370; }
-  .frame.light h1 em { color: inherit; }
 
   .frame.dark {
     background: radial-gradient(circle at 50% 0%, #232B3B 0%, #12161F 68%);
     color: #F5F7FA;
   }
-  .frame.dark .sub { color: #9BA5B8; }
-  .frame.dark h1 em { color: inherit; }
 
   .frame.tint {
     background: linear-gradient(180deg, #EDF3FA 0%, #DFE9F5 100%);
     color: #111318;
   }
-  .frame.tint .sub { color: #526175; }
-  .frame.tint h1 em { color: inherit; }
 
-  .frame.privacy {
-    background: radial-gradient(circle at 50% 0%, #1F2624 0%, #121518 70%);
-    color: #F5F7FA;
-  }
-  .frame.privacy .sub { color: #9AA6A3; }
-  .frame.privacy h1 em { color: inherit; }
 
   .copy {
     text-align: center;
@@ -65,20 +53,9 @@
     line-height: 1.05;
     letter-spacing: -0.032em;
   }
-  h1 em {
-    font-style: normal;
-  }
-
-  .sub {
-    margin-top: 24px;
-    font-size: 38px;
-    font-weight: 450;
-    line-height: 1.3;
-    letter-spacing: -0.01em;
-  }
 
   .window-wrap {
-    margin-top: 76px;
+    margin-top: 90px;
     width: 2180px;
     flex: none;
     border-radius: 26px;
@@ -90,8 +67,7 @@
       0 42px 110px -18px rgba(0,0,0,0.28),
       0 14px 36px -8px rgba(0,0,0,0.16);
   }
-  .frame.dark .window-wrap,
-  .frame.privacy .window-wrap {
+  .frame.dark .window-wrap {
     box-shadow:
       0 0 0 1px rgba(255,255,255,0.12),
       0 50px 130px -16px rgba(0,0,0,0.65),
@@ -106,43 +82,39 @@
 </style>
 </head>
 <body>
-  <div class="frame light" data-file="01-exact-and-similar">
+  <div class="frame light" data-file="01-find-and-clear">
     <div class="copy">
-      <h1>Exact copies and <em>look-alikes</em></h1>
-      <p class="sub">Finds byte-identical duplicates and visually similar shots.</p>
+      <h1>Find and clear duplicate photos</h1>
     </div>
     <div class="window-wrap">
-      <img src="/Users/matbook2/.gemini/antigravity/brain/3075bb1f-6675-4d4b-be5b-2082bdeaed69/scratch/raw_shots/mac-01-results.png" alt="">
+      <img src="macOS-raw/01.png" alt="">
     </div>
   </div>
 
-  <div class="frame dark" data-file="02-compare">
+  <div class="frame dark" data-file="02-choose">
     <div class="copy">
-      <h1>Compare before <em>you delete</em></h1>
-      <p class="sub">Zoom in side by side, then pick what stays.</p>
+      <h1>Choose which photo to keep</h1>
     </div>
     <div class="window-wrap">
-      <img src="/Users/matbook2/.gemini/antigravity/brain/3075bb1f-6675-4d4b-be5b-2082bdeaed69/scratch/raw_shots/mac-02-compare.png" alt="">
+      <img src="macOS-raw/02.png" alt="">
     </div>
   </div>
 
-  <div class="frame tint" data-file="03-one-click">
+  <div class="frame light" data-file="03-compare">
     <div class="copy">
-      <h1>Clear extras in <em>one click</em></h1>
-      <p class="sub">Everything goes to Trash or Recently Deleted.</p>
+      <h1>Compare before you delete</h1>
     </div>
     <div class="window-wrap">
-      <img src="/Users/matbook2/.gemini/antigravity/brain/3075bb1f-6675-4d4b-be5b-2082bdeaed69/scratch/raw_shots/mac-03-cleanup.png" alt="">
+      <img src="macOS-raw/03.png" alt="">
     </div>
   </div>
 
-  <div class="frame privacy" data-file="04-private">
+  <div class="frame dark" data-file="04-private">
     <div class="copy">
-      <h1>100% on <em>your Mac</em></h1>
-      <p class="sub">Photos Library or any folder. Nothing uploaded.</p>
+      <h1>Your photos stay on your Mac</h1>
     </div>
     <div class="window-wrap">
-      <img src="/Users/matbook2/.gemini/antigravity/brain/3075bb1f-6675-4d4b-be5b-2082bdeaed69/scratch/raw_shots/mac-04-welcome.png" alt="">
+      <img src="macOS-raw/04.png" alt="">
     </div>
   </div>
 </body>
