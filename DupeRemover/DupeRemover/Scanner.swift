@@ -656,6 +656,8 @@ final class ScanViewModel: ObservableObject {
         guard !Task.isCancelled else { return finishCancelled() }
 
         var byHash: [String: [Int]] = [:]
+        // Told apart here rather than in the cache, which holds the plain hash.
+        for (i, h) in hashByIndex where allAssets[i].hasCompanion { hashByIndex[i] = h + "+companion" }
         for (i, h) in hashByIndex { byHash[h, default: []].append(i) }
         for (_, idxs) in byHash where idxs.count > 1 {
             for k in 1..<idxs.count { uf.union(idxs[0], idxs[k]) }
@@ -910,25 +912,70 @@ final class ScanViewModel: ObservableObject {
         if selected.contains(id) { selected.remove(id) } else { selected.insert(id) }
     }
 
-    func selectAllButFirstInEveryGroup() {
-        var next: Set<String> = []
-        for g in groups {
-            for a in g.items.dropFirst() { next.insert(a.id) }
+    /// Selects everything but the photo `rule` keeps, in one group or in all of them.
+    /// Replaces whatever was selected there; a group the rule can't judge ends up
+    /// with nothing selected.
+    func selectExtras(keeping rule: KeepRule, in group: DuplicateGroup? = nil) {
+        var next = group == nil ? [] : selected
+        for g in group.map({ [$0] }) ?? groups {
+            next.subtract(g.items.map(\.id))
+            guard let keeper = g.keeper(for: rule) else { continue }
+            next.formUnion(g.items.map(\.id).filter { $0 != keeper.id })
         }
         selected = next
     }
 
-    func clearSelection() { selected = [] }
+    func keepOnly(_ id: String, in group: DuplicateGroup) {
+        selected = selected.union(group.items.map(\.id)).subtracting([id])
+    }
+
+    func isOnlyKept(_ id: String, in group: DuplicateGroup) -> Bool {
+        group.items.allSatisfy { selected.contains($0.id) != ($0.id == id) }
+    }
+
+    /// "18 selected · 12.4 MB", nil when nothing is. iCloud originals don't report a
+    /// size, so a total that includes any is a minimum.
+    var selectionSummary: String? {
+        guard !selected.isEmpty else { return nil }
+        let sizes = groups.flatMap(\.items).filter { selected.contains($0.id) }.map(\.byteSize)
+        let total = sizes.reduce(0, +)
+        let count = "\(selected.count) selected"
+        guard total > 0 else { return count }
+        return count + (sizes.contains(0) ? " · at least " : " · ") + formatBytes(total)
+    }
+
+    /// Clears one group's selection, or everything.
+    func clearSelection(in group: DuplicateGroup? = nil) {
+        if let group {
+            selected.subtract(group.items.map(\.id))
+        } else {
+            selected = []
+        }
+    }
 
     /// Everything selected goes somewhere recoverable: files to the Trash, assets
     /// to Recently Deleted. Files are trashed one by one so one unwritable file
     /// doesn't cost the user the whole batch.
+    ///
+    /// The scan may be hours old by now, so anything it got wrong since is skipped: see
+    /// `safeToDelete`.
     func deleteSelected() async {
-        let chosen = groups.flatMap { $0.items }.filter { selected.contains($0.id) }
-        guard !chosen.isEmpty else { return }
+        let requested = groups.flatMap { $0.items }.filter { selected.contains($0.id) }
+        guard !requested.isEmpty else { return }
+        // One lookup for every group: asking Photos group by group would stall the app.
+        let keptAssets = groups
+            .filter { $0.items.contains { selected.contains($0.id) } }
+            .flatMap(\.items)
+            .filter { $0.localURL == nil && !selected.contains($0.id) }
+            .map(\.id)
+        let present = keptAssets.isEmpty ? [] : PhotoLibrary.existing(ids: keptAssets)
+        let chosen = groups.flatMap { safeToDelete(in: $0, presentAssets: present) }
+        let skipped = requested.count - chosen.count
 
         var trashed: Set<String> = []
         var failed = 0
+        deleteErrorTitle = nil
+        deleteErrorMessage = nil
 
         for item in chosen {
             guard let url = item.localURL else { continue }
@@ -973,6 +1020,8 @@ final class ScanViewModel: ObservableObject {
                 + (failed > 0 ? " \(failed) could not be deleted." : "")
         } else if failed > 0 {
             statusText = "Couldn't delete \(failed) item\(failed == 1 ? "" : "s")."
+        } else if skipped > 0 {
+            statusText = "Nothing deleted. Scan again to continue."
         } else {
             statusText = "Nothing deleted."
         }
@@ -981,6 +1030,29 @@ final class ScanViewModel: ObservableObject {
             deleteErrorMessage = !assetIDs.isEmpty
                 ? "Apple Photos doesn't allow third-party apps to delete photos from shared albums or items you don't own.\n\nRemove them directly in the Photos app instead."
                 : "Some files couldn't be moved to the Trash because their folder is read-only or protected by the system."
+        }
+        if skipped > 0 {
+            let reason = "Some photos were changed, moved or deleted after the scan, so deleting these might not leave you a copy. Scan again to see what's there now."
+            deleteErrorTitle = deleteErrorTitle ?? "Skipped \(skipped) Photo\(skipped == 1 ? "" : "s")"
+            deleteErrorMessage = [deleteErrorMessage, reason].compactMap { $0 }.joined(separator: "\n\n")
+        }
+    }
+
+    /// The selected photos in `group` that are still what the scan compared. When some of
+    /// the group was meant to be kept, at least one of those has to be there still, or
+    /// deleting the rest would leave no copy at all. Selecting a whole group is the
+    /// user's own choice and goes through.
+    private func safeToDelete(in group: DuplicateGroup, presentAssets: Set<String>) -> [ScanItem] {
+        let chosen = group.items.filter { selected.contains($0.id) }
+        guard !chosen.isEmpty else { return [] }
+        let kept = group.items.filter { !selected.contains($0.id) }
+        guard kept.isEmpty || kept.contains(where: { item in
+            item.localURL.map { FileSource.isUnchanged(item, at: $0) } ?? presentAssets.contains(item.id)
+        }) else { return [] }
+        return chosen.filter { item in
+            // A missing file goes through, to be reported as one that couldn't be deleted.
+            guard let url = item.localURL, FileManager.default.fileExists(atPath: url.path) else { return true }
+            return FileSource.isUnchanged(item, at: url)
         }
     }
 }

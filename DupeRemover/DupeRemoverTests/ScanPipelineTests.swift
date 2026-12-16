@@ -228,8 +228,8 @@ struct ScanPipelineTests {
 
     // MARK: Selection and deletion
 
-    @Test("select all but first leaves exactly one keeper per group")
-    func selectAllButFirst() async {
+    @Test("select extras leaves exactly one keeper per group")
+    func selectExtras() async {
         let dir = TestImages.tempDir("select")
         let city = TestImages.write(.cityscape, to: dir, named: "city.png")
         TestImages.copy(city, to: "city-2.png")
@@ -237,7 +237,7 @@ struct ScanPipelineTests {
 
         let vm = model()
         await vm.scanFolders([dir])
-        vm.selectAllButFirstInEveryGroup()
+        vm.selectExtras(keeping: .oldest)
 
         #expect(vm.selected.count == 2)
         for group in vm.groups {
@@ -294,6 +294,178 @@ struct ScanPipelineTests {
                 try? FileManager.default.removeItem(at: trash.appendingPathComponent(name))
             }
         }
+    }
+
+    /// "Keep oldest" takes the first item, so the order the scan produces is what
+    /// decides which photo survives.
+    @Test("a scanned group lists its oldest photo first")
+    func groupsAreOldestFirst() async throws {
+        let dir = TestImages.tempDir("order")
+        let a = TestImages.write(.beach, to: dir, named: "a.png")
+        let b = TestImages.copy(a, to: "b.png")
+        let c = TestImages.copy(a, to: "c.png")
+        for (url, day) in [(a, 3.0), (b, 1.0), (c, 2.0)] {
+            try FileManager.default.setAttributes(
+                [.creationDate: Date(timeIntervalSince1970: 1_600_000_000 + day * 86_400)],
+                ofItemAtPath: url.path)
+        }
+
+        let vm = model()
+        await vm.scanFolders([dir])
+
+        let group = try #require(vm.groups.first)
+        #expect(group.items.map(\.name) == ["b.png", "c.png", "a.png"])
+        #expect(group.keeper(for: .oldest)?.name == "b.png")
+        #expect(group.keeper(for: .newest)?.name == "a.png")
+    }
+
+    @Test("a new scan starts with nothing selected")
+    func rescanClearsSelection() async {
+        let dir = TestImages.tempDir("reselect")
+        TestImages.copy(TestImages.write(.beach, to: dir, named: "a.png"), to: "b.png")
+
+        let vm = model()
+        await vm.scanFolders([dir])
+        vm.selectExtras(keeping: .oldest)
+        #expect(vm.selected.count == 1)
+
+        await vm.rescan()
+        #expect(vm.groups.count == 1)
+        #expect(vm.selected.isEmpty)
+    }
+
+    /// Only a Mac is sure to have a Trash for these files.
+    #if os(macOS)
+    @Test("deleting some of a group keeps the rest of it listed and on disk")
+    func partialDelete() async throws {
+        let dir = TestImages.tempDir("partial")
+        let stamp = UUID().uuidString.prefix(8)
+        let a = TestImages.write(.forest, to: dir, named: "dupetest-\(stamp)-a.png")
+        TestImages.copy(a, to: "dupetest-\(stamp)-b.png")
+        TestImages.copy(a, to: "dupetest-\(stamp)-c.png")
+
+        let vm = model()
+        await vm.scanFolders([dir])
+        let items = try #require(vm.groups.first).items
+        vm.selected = [items[0].id]
+        await vm.deleteSelected()
+
+        #expect(vm.groups.first?.items.map(\.id) == items.dropFirst().map(\.id))
+        #expect(vm.selected.isEmpty)
+        #expect(try FileManager.default.contentsOfDirectory(atPath: dir.path).count == 2)
+
+        // Selecting and deleting the extras of what's left spares exactly the keeper.
+        vm.selectExtras(keeping: .oldest)
+        await vm.deleteSelected()
+        #expect(vm.groups.isEmpty)
+        #expect(FileManager.default.fileExists(atPath: items[1].id))
+        #expect(!FileManager.default.fileExists(atPath: items[2].id))
+    }
+    #endif
+
+    @Test("a file that can't be deleted stays listed and raises the alert")
+    func failedDelete() async throws {
+        let dir = TestImages.tempDir("faildelete")
+        let a = TestImages.write(.portrait, to: dir, named: "a.png")
+        let b = TestImages.copy(a, to: "b.png")
+
+        let vm = model()
+        await vm.scanFolders([dir])
+        let target = try #require(vm.groups.first?.items.first { $0.name == "b.png" })
+        try FileManager.default.removeItem(at: b)     // gone before the app gets to it
+        vm.selected = [target.id]
+        await vm.deleteSelected()
+
+        #expect(vm.groups.first?.items.count == 2)
+        #expect(vm.statusText.contains("Couldn't delete 1"))
+        #expect(vm.deleteErrorTitle != nil)
+        #expect(vm.deleteErrorMessage != nil)
+    }
+
+    /// Listed twice, a photo looks like its own duplicate, and deleting "one copy"
+    /// deletes the only one.
+    @Test("picking a folder and one inside it doesn't list a file twice")
+    func overlappingFolders() async throws {
+        let dir = TestImages.tempDir("overlap")
+        let inner = dir.appendingPathComponent("trip")
+        try FileManager.default.createDirectory(at: inner, withIntermediateDirectories: true)
+        TestImages.write(.beach, to: inner, named: "only.png")
+
+        let vm = model()
+        await vm.scanFolders([dir, inner])
+
+        #expect(vm.lastScannedCount == 1)
+        #expect(vm.groups.isEmpty)
+    }
+
+    @Test("nothing is deleted once the copy being kept is gone or changed", arguments: [true, false])
+    func keeperGone(removed: Bool) async throws {
+        let dir = TestImages.tempDir("keepergone")
+        let stamp = UUID().uuidString.prefix(8)
+        let a = TestImages.write(.forest, to: dir, named: "dupetest-\(stamp)-a.png")
+        TestImages.copy(a, to: "dupetest-\(stamp)-b.png")
+
+        let vm = model()
+        await vm.scanFolders([dir])
+        let items = try #require(vm.groups.first).items
+        let keeper = try #require(items[0].localURL), extra = try #require(items[1].localURL)
+        vm.selectExtras(keeping: .oldest)
+        if removed {
+            try FileManager.default.removeItem(at: keeper)
+        } else {
+            try Data("edited".utf8).write(to: keeper)
+        }
+        await vm.deleteSelected()
+
+        #expect(FileManager.default.fileExists(atPath: extra.path))
+        #expect(vm.deleteErrorTitle == "Skipped 1 Photo")
+    }
+
+    @Test("a file edited since the scan is no longer a duplicate, so it isn't deleted")
+    func extraEdited() async throws {
+        let dir = TestImages.tempDir("extraedited")
+        let a = TestImages.write(.forest, to: dir, named: "a.png")
+        TestImages.copy(a, to: "b.png")
+
+        let vm = model()
+        await vm.scanFolders([dir])
+        vm.selectExtras(keeping: .oldest)
+        let extra = try #require(vm.groups.first?.items.last?.localURL)
+        try Data("edited".utf8).write(to: extra)
+        await vm.deleteSelected()
+
+        #expect(FileManager.default.fileExists(atPath: extra.path))
+        #expect(vm.deleteErrorTitle == "Skipped 1 Photo")
+    }
+
+    @Test("a Live Photo and a plain still of it are not identical", arguments: [true, false])
+    func companions(bothLive: Bool) async {
+        let dir = TestImages.tempDir("companion")
+        let a = TestImages.write(.beach, to: dir, named: "a.png")
+        TestImages.copy(a, to: "b.png")
+        var items = FileSource.enumerate([dir])
+        items[0].hasCompanion = true
+        items[1].hasCompanion = bothLive
+
+        let vm = model()
+        await vm.runScan(items)
+        #expect(vm.groups.count == (bothLive ? 1 : 0))
+    }
+
+    @Test("the scope button names what will be scanned")
+    func scopeTitles() {
+        let vm = model()
+        #expect(vm.scopeTitle == "Entire library")
+        vm.scope = .personal
+        #expect(vm.scopeTitle == "Personal library")
+        vm.scope = .shared
+        #expect(vm.scopeTitle == "Shared library")
+        vm.albums = [AlbumOption(id: "x", title: "Trip", count: 3, kind: .user,
+                                 symbolName: nil, keyAssetID: nil)]
+        vm.scope = .album("x")
+        #expect(vm.scopeTitle == "Trip")
+        vm.scope = .album("deleted")
+        #expect(vm.scopeTitle == "Album")
     }
 
     @Test("deleting nothing does nothing")
@@ -412,7 +584,7 @@ struct ScanPipelineTests {
     ///
     /// Driven with file-backed items marked non-local, which is the one way to get a
     /// fingerprint that really succeeds for a photo the hash phase refuses to touch.
-    @Test("a fingerprint from the cache still counts as compared")
+    @Test("a fingerprint from the cache still counts as compared", .enabled(if: TestSupport.visionAvailable))
     func cachedFingerprintClearsTheSkip() async {
         let dir = TestImages.tempDir("icloud-cached")
         let a = TestImages.write(.beach, to: dir, named: "a.png")

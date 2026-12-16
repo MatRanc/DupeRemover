@@ -169,7 +169,7 @@ enum PhotoLibrary {
             }
             let mtime = (asset.modificationDate ?? asset.creationDate ?? .distantPast)
                 .timeIntervalSince1970
-            let ctime = (asset.creationDate ?? .distantPast).timeIntervalSince1970
+            let ctime = asset.creationDate?.timeIntervalSince1970 ?? ScanItem.unknownDate
             let resources = PHAssetResource.assetResources(for: asset)
             let name = resources.first?.originalFilename ?? asset.localIdentifier
             let byteSize = fileSize(of: resources)
@@ -184,8 +184,12 @@ enum PhotoLibrary {
                 pixelHeight: asset.pixelHeight,
                 // Pixel count, not byte size: iCloud-only originals often report
                 // no local size, and byte-identical photos always share dimensions.
-                token: Int64(asset.pixelWidth) * Int64(asset.pixelHeight),
-                isLocal: isLocallyAvailable(resources)
+                // Negative once edited: an edit is never identical to its original, and
+                // the change drops hashes cached when we still read the original's bytes.
+                token: Int64(asset.pixelWidth) * Int64(asset.pixelHeight)
+                    * (isEdited(resources.map(\.type)) ? -1 : 1),
+                isLocal: isLocallyAvailable(resources),
+                hasCompanion: resources.contains { $0.type == .pairedVideo || $0.type == .alternatePhoto }
             ))
             if index % step == 0 || index == total - 1 {
                 progress(total > 0 ? Double(index + 1) / Double(total) : 1)
@@ -386,9 +390,20 @@ enum PhotoLibrary {
     }
 
     nonisolated private static func primaryImageResource(in resources: [PHAssetResource]) -> PHAssetResource? {
-        resources.first { $0.type == .photo }
-            ?? resources.first { $0.type == .fullSizePhoto }
-            ?? resources.first
+        primaryIndex(of: resources.map(\.type)).map { resources[$0] }
+    }
+
+    /// The photo as it looks now. An edited one keeps its original as `.photo` beside the
+    /// edited `.fullSizePhoto`; reading the original would call an edit and its unedited
+    /// copy identical. Nil when there's an edit whose result we can't read.
+    nonisolated static func primaryIndex(of types: [PHAssetResourceType]) -> Int? {
+        if let edited = types.firstIndex(of: .fullSizePhoto) { return edited }
+        if isEdited(types) { return nil }
+        return types.firstIndex(of: .photo) ?? types.indices.first
+    }
+
+    nonisolated static func isEdited(_ types: [PHAssetResourceType]) -> Bool {
+        types.contains(.fullSizePhoto) || types.contains(.adjustmentData)
     }
 
     /// On-disk byte size of an asset's primary image resource. `fileSize` isn't part
@@ -618,6 +633,17 @@ enum PhotoLibrary {
 
     /// Moves the given assets to "Recently Deleted". iOS shows its own confirmation
     /// sheet; the user can restore from Recently Deleted for ~30 days.
+    /// Which of these are still in the library.
+    static func existing(ids: [String]) -> Set<String> {
+        let options = PHFetchOptions()
+        options.includeAssetSourceTypes = allSources
+        options.includeHiddenAssets = true
+        var found: Set<String> = []
+        PHAsset.fetchAssets(withLocalIdentifiers: ids, options: options)
+            .enumerateObjects { asset, _, _ in found.insert(asset.localIdentifier) }
+        return found
+    }
+
     static func deleteAssets(ids: [String]) async throws {
         let assets = PHAsset.fetchAssets(withLocalIdentifiers: ids, options: nil)
         try await PHPhotoLibrary.shared().performChanges {

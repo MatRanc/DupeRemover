@@ -19,7 +19,16 @@ struct ContentView: View {
     @Environment(\.scenePhase) private var scenePhase
     @State private var showingDeleteConfirm = false
     @State private var showingAbout = false
+    @Environment(\.horizontalSizeClass) private var sizeClass
     #endif
+
+    private var isCompact: Bool {
+        #if os(iOS)
+        sizeClass == .compact
+        #else
+        false
+        #endif
+    }
 
     // MARK: Shell
     //
@@ -86,7 +95,7 @@ struct ContentView: View {
         #else
         VStack(spacing: 0) {
             matchingRow
-                .padding(.horizontal, 12)
+                .padding(.horizontal, 16)     // lines up with the list
                 .padding(.vertical, 8)
             Divider()
             results
@@ -95,7 +104,7 @@ struct ContentView: View {
                 statusBar
             }
         }
-        .frame(minWidth: 680, minHeight: 560)
+        .frame(minWidth: 760, minHeight: 560)     // narrower clips the matching row
         .background {
             GeometryReader { geo in
                 Color.clear
@@ -349,16 +358,51 @@ struct ContentView: View {
         .animation(.easeInOut(duration: 0.18), value: vm.scanSource)
     }
 
+    #if os(macOS)
+    /// Not a List: that picks its own gaps, and they differ between the pinned header,
+    /// the other headers, the rows and the end of a section. Here every photo has 8pt
+    /// above and below it, wherever it sits.
+    private var groupList: some View {
+        ScrollView {
+            LazyVStack(spacing: 0, pinnedViews: .sectionHeaders) {
+                ForEach(vm.groups) { group in
+                    Section {
+                        ForEach(group.items) { item in
+                            let isFirst = item.id == group.items.first?.id
+                            let isLast = item.id == group.items.last?.id
+                            itemRow(item, in: group)
+                                .overlay(alignment: .bottom) {
+                                    if !isLast {
+                                        Divider()
+                                            .padding(.leading, 114)     // starts at the text
+                                            .padding(.trailing, 16)
+                                    }
+                                }
+                                .padding(.top, isFirst ? 4 : 0)
+                                .padding(.bottom, isLast ? 4 : 0)
+                        }
+                    } header: {
+                        groupHeader(for: group)
+                            .padding(.horizontal, 16)
+                            .padding(.vertical, 6)
+                            .background(GroupHeaderBand())
+                    }
+                }
+                if showsICloudNote {
+                    iCloudNote
+                        .frame(maxWidth: .infinity)
+                        .padding(16)
+                }
+            }
+        }
+        .background(Color(nsColor: .textBackgroundColor))
+    }
+    #else
     private var groupList: some View {
         List {
             ForEach(vm.groups) { group in
                 Section {
-                    ForEach(group.items) { item in
-                        ItemRow(
-                            item: item,
-                            isSelected: vm.selected.contains(item.id)
-                        ) { vm.toggle(item.id) }
-                    }
+                    ForEach(group.items) { itemRow($0, in: group) }
                 } header: {
                     groupHeader(for: group)
                 }
@@ -372,9 +416,18 @@ struct ContentView: View {
                 Section { iCloudNote.frame(maxWidth: .infinity) }
             }
         }
-        #if os(iOS)
         .listStyle(.insetGrouped)
-        #endif
+    }
+    #endif
+
+    private func itemRow(_ item: ScanItem, in group: DuplicateGroup) -> some View {
+        ItemRow(
+            item: item,
+            isSelected: vm.selected.contains(item.id),
+            shortFolder: group.shortFolder(of: item),
+            isOnlyKept: vm.isOnlyKept(item.id, in: group),
+            onKeepOnly: { vm.keepOnly(item.id, in: group) }
+        ) { vm.toggle(item.id) }
     }
 
     /// Photos left out because their originals live in iCloud. Not an error: the scan
@@ -546,34 +599,164 @@ struct ContentView: View {
     }
 
     private func groupHeader(for group: DuplicateGroup) -> some View {
-        HStack(spacing: 8) {
-            Text(group.mode == .identical ? "Identical" : "Similar")
-                .font(.caption2)
-                .fontWeight(.semibold)
-                .padding(.horizontal, 7)
-                .padding(.vertical, 2)
-                .background(
-                    group.mode == .identical
-                        ? Color.blue.opacity(0.18)
-                        : Color.purple.opacity(0.18)
-                )
-                .clipShape(Capsule())
-            Text("\(group.items.count) photos")
-            if group.mode == .identical, let size = group.items.first?.byteSize, size > 0 {
-                Text("· \(formatBytes(size)) each")
-                    .foregroundStyle(.secondary)
+        // Two lines only when one can't hold it, which takes a very large text size.
+        ViewThatFits(in: .horizontal) {
+            HStack(spacing: 8) {
+                groupSummary(for: group)
+                Spacer(minLength: 8)
+                groupActions(for: group)
             }
-            Spacer()
-            Button {
-                comparingGroup = group
-            } label: {
-                Label("Compare", systemImage: "rectangle.split.2x1")
+            VStack(alignment: .leading, spacing: 4) {
+                HStack(spacing: 8) { groupSummary(for: group) }
+                groupActions(for: group)
             }
-            .buttonStyle(.borderless)
-            .font(.callout)
         }
         .textCase(nil)
         .font(.subheadline)
+    }
+
+    @ViewBuilder
+    private func groupSummary(for group: DuplicateGroup) -> some View {
+        Text(group.mode == .identical ? "Identical" : "Similar")
+            .font(.caption2)
+            .fontWeight(.semibold)
+            #if os(macOS)
+            .foregroundStyle(.secondary)
+            #endif
+            .padding(.horizontal, 7)
+            .padding(.vertical, 2)
+            .background(
+                group.mode == .identical
+                    ? Color.blue.opacity(0.18)
+                    : Color.purple.opacity(0.18)
+            )
+            .clipShape(Capsule())
+        Text("\(group.items.count) photos")
+            .lineLimit(1)
+            #if os(macOS)
+            .foregroundStyle(.secondary)
+            #endif
+    }
+
+    private func groupActions(for group: DuplicateGroup) -> some View {
+        #if os(macOS)
+        HStack(spacing: 6) {
+            selectExtrasMenu(for: group)
+                .menuStyle(.button)
+            compareButton(for: group)
+        }
+        .buttonStyle(HeaderButtonStyle())
+        .font(.subheadline)
+        #else
+        // Wider than the gaps inside each button, so the menu's arrow doesn't read
+        // as part of the Compare icon.
+        HStack(spacing: 14) {
+            selectExtrasMenu(for: group)
+                .menuStyle(.button)
+            compareButton(for: group)
+        }
+        .buttonStyle(.borderless)
+        .font(.callout)
+        #endif
+    }
+
+    private func compareButton(for group: DuplicateGroup) -> some View {
+        Button {
+            comparingGroup = group
+        } label: {
+            HStack(spacing: 4) {
+                #if os(iOS)
+                Image(systemName: "rectangle.split.2x1")
+                #endif
+                // An iPhone header has no room for both labels.
+                if !isCompact { Text("Compare").lineLimit(1) }
+            }
+            .comfortableTapArea()
+        }
+        .accessibilityLabel("Compare")
+    }
+
+    /// One menu for both places it appears: no group means every group.
+    private func selectExtrasMenu(for group: DuplicateGroup? = nil) -> some View {
+        Menu {
+            Section(group == nil ? "In every group" : "In this group") {
+                ForEach(KeepRule.allCases, id: \.self) { rule in
+                    Button(rule.title) { vm.selectExtras(keeping: rule, in: group) }
+                        .disabled(!(group.map { [$0] } ?? vm.groups)
+                            .contains { $0.keeper(for: rule) != nil })
+                }
+            }
+            if let group {
+                Divider()
+                Button("Clear selection") { vm.clearSelection(in: group) }
+                    .disabled(!group.items.contains { vm.selected.contains($0.id) })
+            }
+        } label: {
+            HStack(spacing: 4) {
+                Text(group == nil ? "Select all extras" : "Select extras")
+                    .lineLimit(1)
+                Image(systemName: "chevron.down")
+                    .font(.caption2)
+            }
+            .comfortableTapArea()
+        }
+        // The label draws its own arrow, so the gap before it is the same everywhere.
+        .menuIndicator(.hidden)
+        .fixedSize()
+        // Opening upward from the iPhone bottom bar would otherwise reverse the list.
+        .menuOrder(.fixed)
+        .disabled(vm.isScanning)
+    }
+}
+
+#if os(macOS)
+/// A quiet filled button, small enough that group headers stay tight.
+private struct HeaderButtonStyle: ButtonStyle {
+    @Environment(\.isEnabled) private var isEnabled
+    @Environment(\.colorScheme) private var colorScheme
+
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .foregroundStyle(.primary.opacity(isEnabled ? 0.65 : 0.3))
+            .padding(.horizontal, 7)
+            // As tall as the label across from it, so the band has the same space
+            // above and below both.
+            .padding(.vertical, 1.5)
+            .background(.primary.opacity(fill(isPressed: configuration.isPressed)),
+                        in: .rect(cornerRadius: 5))
+            .contentShape(Rectangle())
+    }
+
+    /// Strong enough to stand out on top of the header's band.
+    private func fill(isPressed: Bool) -> Double {
+        if isPressed { return 0.18 }
+        return colorScheme == .dark ? 0.08 : 0.06
+    }
+}
+
+/// A light tint across the whole header. Opaque underneath, because rows scroll
+/// beneath it while it's pinned.
+private struct GroupHeaderBand: View {
+    @Environment(\.colorScheme) private var colorScheme
+
+    var body: some View {
+        Color(nsColor: .textBackgroundColor)
+            .overlay(Color.primary.opacity(colorScheme == .dark ? 0.045 : 0.035))
+    }
+}
+#endif
+
+private extension View {
+    /// Grows what a finger can hit towards 44pt without moving anything on screen.
+    @ViewBuilder
+    func comfortableTapArea() -> some View {
+        #if os(iOS)
+        padding(.vertical, 12).padding(.horizontal, 4)
+            .contentShape(Rectangle())
+            .padding(.vertical, -12).padding(.horizontal, -4)
+        #else
+        self
+        #endif
     }
 }
 
@@ -669,25 +852,34 @@ extension ContentView {
         .padding(.vertical, 10)
     }
 
+    private var clearSelectionButton: some View {
+        Button { vm.clearSelection() } label: {
+            Text("Clear selection")
+                .lineLimit(1)
+                .comfortableTapArea()
+        }
+        .disabled(vm.selected.isEmpty || vm.isScanning)
+    }
+
     @ViewBuilder
     private var bottomBar: some View {
         if showingResults {
             VStack(spacing: 14) {
-                HStack {
-                    Button("Select all but first") {
-                        vm.selectAllButFirstInEveryGroup()
+                // Stacked only when very large text leaves no room side by side.
+                ViewThatFits(in: .horizontal) {
+                    HStack {
+                        selectExtrasMenu()
+                        Spacer()
+                        clearSelectionButton
                     }
-                    .font(.callout)
-                    .padding(.vertical, 6)
-                    .contentShape(Rectangle())
-                    .disabled(vm.isScanning)
-                    Spacer()
-                    Button("Clear") { vm.clearSelection() }
-                        .font(.callout)
-                        .padding(.vertical, 6)
-                        .contentShape(Rectangle())
-                        .disabled(vm.selected.isEmpty || vm.isScanning)
+                    VStack(alignment: .leading, spacing: 12) {
+                        selectExtrasMenu()
+                        clearSelectionButton
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
                 }
+                .font(.callout)
+                .padding(.vertical, 6)
                 Button(role: .destructive) {
                     showingDeleteConfirm = true
                 } label: {
@@ -802,12 +994,14 @@ extension ContentView {
             if vm.matchSimilar {
                 HStack(spacing: 6) {
                     Text("Loose")
+                        .fixedSize()
                         .foregroundStyle(.secondary)
                     Slider(value: similarity, in: 60...95, onEditingChanged: { editing in
                         if !editing { vm.tolerancePercent = vm.tolerancePercent.rounded() }
                     })
                         .frame(minWidth: 90, idealWidth: 130, maxWidth: 160)
                     Text("Strict")
+                        .fixedSize()
                         .foregroundStyle(.secondary)
                     Text("\(Int(similarity.wrappedValue.rounded()))%")
                         .monospacedDigit()
@@ -825,11 +1019,7 @@ extension ContentView {
             Spacer(minLength: 8)
 
             if showingResults {
-                Button("Select all but first") {
-                    vm.selectAllButFirstInEveryGroup()
-                }
-                .disabled(vm.isScanning)
-                .fixedSize()
+                selectExtrasMenu()
                 .transition(.opacity)
 
                 Button("Clear selection") {
@@ -847,11 +1037,14 @@ extension ContentView {
     var statusBar: some View {
         HStack {
             Text(vm.hasScanned ? vm.statusText : emptyStatePrompt)
-                .foregroundStyle(.secondary)
-                .font(.callout)
             Spacer()
+            if let summary = vm.selectionSummary {
+                Text(summary).monospacedDigit()
+            }
         }
-        .padding(.horizontal, 12)
+        .foregroundStyle(.secondary)
+        .font(.callout)
+        .padding(.horizontal, 16)
         .padding(.vertical, 6)
     }
 }

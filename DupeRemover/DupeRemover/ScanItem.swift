@@ -16,7 +16,7 @@ nonisolated struct ScanItem: Identifiable, Hashable, Sendable {
     let source: ItemSource
     let name: String
     let mtime: Double       // modification (or creation) date as epoch seconds
-    let creationDate: Double
+    let creationDate: Double    // `unknownDate` when Photos has none
     let byteSize: Int64     // 0 when unknown (iCloud-only originals)
     let pixelWidth: Int     // 0 for files — never decoded just to measure
     let pixelHeight: Int
@@ -27,6 +27,11 @@ nonisolated struct ScanItem: Identifiable, Hashable, Sendable {
     // bytes the scan deliberately will not download — so hashing them can only
     // fail. Always true for files.
     var isLocal: Bool = true
+    // A Live Photo's video or a RAW original stored alongside the image. The bytes we
+    // hash don't cover it, so a match without one isn't the same photo.
+    var hasCompanion: Bool = false
+
+    static let unknownDate = Date.distantPast.timeIntervalSince1970
 
     var localURL: URL? {
         if case .file(let url) = source { return url }
@@ -43,4 +48,71 @@ nonisolated struct DuplicateGroup: Identifiable {
     let id: String
     var items: [ScanItem]
     var mode: MatchMode
+    /// How many leading folders every file here has in common. Worked out once: rows
+    /// redraw on every click, and a group can hold thousands of files.
+    private let sharedFolders: Int
+
+    init(id: String, items: [ScanItem], mode: MatchMode) {
+        self.id = id
+        self.items = items
+        self.mode = mode
+        let folders = items.compactMap(Self.folder)
+        sharedFolders = folders.dropFirst().reduce(folders.first?.count ?? 0) { count, other in
+            min(count, zip(folders[0], other).prefix { $0 == $1 }.count)
+        }
+    }
+
+    private static func folder(of item: ScanItem) -> [String]? {
+        item.localURL?.deletingLastPathComponent().pathComponents
+    }
+
+    /// A file's folder without the part its whole group shares, for rows too narrow for
+    /// the full path: "…/Germany/scans". The last shared folder stays, so a photo that
+    /// sits right in it still has something to show. Nil for library photos.
+    func shortFolder(of item: ScanItem) -> String? {
+        guard sharedFolders > 2, let own = Self.folder(of: item) else { return nil }
+        return "…/" + own.dropFirst(sharedFolders - 1).joined(separator: "/")
+    }
+}
+
+/// Which photo survives when the rest of a group is selected for deletion.
+nonisolated enum KeepRule: CaseIterable {
+    case oldest, newest, largest, smallest
+
+    var title: String {
+        switch self {
+        case .oldest: "Keep oldest"
+        case .newest: "Keep newest"
+        case .largest: "Keep largest file"
+        case .smallest: "Keep smallest file"
+        }
+    }
+}
+
+nonisolated extension DuplicateGroup {
+    /// The one photo `rule` keeps, or nil when the group can't be judged by it: an
+    /// iCloud original with no known size might be the largest or the smallest, a photo
+    /// with no date might be the oldest or the newest, and guessing would mark the
+    /// wrong photo for deletion.
+    ///
+    /// `items` is sorted oldest first and only a strictly better photo replaces the
+    /// current pick, so ties keep the oldest.
+    func keeper(for rule: KeepRule) -> ScanItem? {
+        guard var best = items.first else { return nil }
+        let canJudge = switch rule {
+        case .oldest, .newest: items.allSatisfy { $0.creationDate != ScanItem.unknownDate }
+        case .largest, .smallest: items.allSatisfy { $0.byteSize > 0 }
+        }
+        guard canJudge else { return nil }
+        for item in items.dropFirst() {
+            let isBetter = switch rule {
+            case .oldest: false
+            case .newest: item.creationDate > best.creationDate
+            case .largest: item.byteSize > best.byteSize
+            case .smallest: item.byteSize < best.byteSize
+            }
+            if isBetter { best = item }
+        }
+        return best
+    }
 }

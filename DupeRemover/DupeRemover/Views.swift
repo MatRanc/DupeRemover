@@ -32,11 +32,17 @@ extension View {
 struct ItemRow: View {
     let item: ScanItem
     let isSelected: Bool
+    /// Stands in for the full path when that doesn't fit.
+    var shortFolder: String?
+    /// Already the only photo its group keeps.
+    let isOnlyKept: Bool
+    let onKeepOnly: () -> Void
     let onToggle: () -> Void
     #if os(iOS)
     @State private var showingInfo = false
     #else
     @State private var showingPreview = false
+    @State private var isHovering = false
     #endif
 
     var body: some View {
@@ -55,7 +61,7 @@ struct ItemRow: View {
                     .font(.body)
                     .lineLimit(1)
                     .truncationMode(.middle)
-                Text(Self.subtitle(for: item))
+                subtitleText
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
@@ -65,15 +71,20 @@ struct ItemRow: View {
             Spacer()
 
             #if os(macOS)
-            if item.byteSize > 0 {
-                Text(formatBytes(item.byteSize))
-                    .font(.callout)
-                    .foregroundStyle(.secondary)
+            if isHovering {
+                // Stays after it's clicked. If it went away, a double-click's second
+                // click would land on the row and select the photo being kept.
+                Button("Keep only this", action: onKeepOnly)
+                    .opacity(isOnlyKept ? 0.4 : 1)
+                    .controlSize(.small)
+                    .fixedSize()
+                    .help("Select every other photo in this group")
             }
             Button {
                 showingPreview.toggle()
             } label: {
-                Image(systemName: "eye")
+                Image(systemName: "plus.magnifyingglass")
+                    .frame(width: 16)
             }
             .buttonStyle(.borderless)
             .help("Preview photo")
@@ -95,13 +106,25 @@ struct ItemRow: View {
                 Button {
                     NSWorkspace.shared.activateFileViewerSelecting([url])
                 } label: {
-                    Image(systemName: "magnifyingglass")
+                    Image(systemName: "folder")
+                        .frame(width: 16)
                 }
                 .buttonStyle(.borderless)
-                .help("Reveal in Finder")
+                .help("Show in Finder")
             }
+            // Always present, so the icons line up even where the size is unknown.
+            Text(item.byteSize > 0 ? formatBytes(item.byteSize) : "")
+                .font(.callout)
+                .monospacedDigit()
+                .foregroundStyle(.secondary)
+                .frame(minWidth: 56, alignment: .trailing)
             #endif
         }
+        #if os(macOS)
+        .padding(.horizontal, 16)
+        .padding(.vertical, 4)
+        .background(Color.primary.opacity(isHovering ? 0.03 : 0))
+        #endif
         .contentShape(Rectangle())
         .onTapGesture { onToggle() }
         #if os(iOS)
@@ -118,15 +141,55 @@ struct ItemRow: View {
         }
         .sheet(isPresented: $showingInfo) { ItemInfoSheet(item: item) }
         .contextMenu {
-            Button {
-                onToggle()
-            } label: {
-                Label(isSelected ? "Deselect" : "Select",
-                      systemImage: isSelected ? "circle" : "checkmark.circle")
-            }
+            selectionActions
         } preview: {
             ItemPreview(item: item)
         }
+        #else
+        .onHover { isHovering = $0 }
+        .contextMenu { selectionActions }
+        #endif
+    }
+
+    @ViewBuilder
+    private var selectionActions: some View {
+        Button {
+            onToggle()
+        } label: {
+            Label(isSelected ? "Deselect" : "Select",
+                  systemImage: isSelected ? "circle" : "checkmark.circle")
+        }
+        if !isOnlyKept {
+            Button(action: onKeepOnly) {
+                Label("Keep only this", systemImage: "checkmark.rectangle.stack")
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var subtitleText: some View {
+        let full = Self.subtitle(for: item, includesSize: !showsSizeColumn)
+        #if os(macOS)
+        if let shortFolder {
+            ViewThatFits(in: .horizontal) {
+                Text(full)
+                Text(shortFolder)
+            }
+            .help(full)
+        } else {
+            Text(full)
+        }
+        #else
+        Text(full)
+        #endif
+    }
+
+    /// The Mac row has a size column, so its subtitle doesn't repeat it.
+    private var showsSizeColumn: Bool {
+        #if os(macOS)
+        true
+        #else
+        false
         #endif
     }
 
@@ -152,7 +215,7 @@ struct ItemRow: View {
     /// containing folder for a file, which is what tells two copies apart.
     /// Unknown parts are left out — iCloud-only originals report no size, and
     /// files are never decoded just to learn their dimensions.
-    private static func subtitle(for item: ScanItem) -> String {
+    private static func subtitle(for item: ScanItem, includesSize: Bool = true) -> String {
         if let url = item.localURL {
             #if os(iOS)
             return url.deletingLastPathComponent().lastPathComponent
@@ -164,7 +227,7 @@ struct ItemRow: View {
         if item.pixelWidth > 0, item.pixelHeight > 0 {
             parts.append("\(item.pixelWidth)×\(item.pixelHeight)")
         }
-        if item.byteSize > 0 {
+        if includesSize, item.byteSize > 0 {
             parts.append(byteFormatter.string(fromByteCount: item.byteSize))
         }
         parts.append(dateText(item.creationDate))

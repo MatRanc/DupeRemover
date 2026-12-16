@@ -26,10 +26,13 @@ enum FileSource {
     /// them (the scan never needs them, only the row subtitle would).
     nonisolated static func enumerate(_ folders: [URL]) -> [ScanItem] {
         var items: [ScanItem] = []
+        // Picking a folder and one inside it walks the same files twice. Listed twice,
+        // a file looks like its own duplicate, and deleting "one copy" deletes it.
+        var seen: Set<String> = []
         for folder in folders {
             guard let enumerator = FileManager.default.enumerator(
                 at: folder,
-                includingPropertiesForKeys: [.fileSizeKey, .isRegularFileKey, .contentModificationDateKey, .creationDateKey],
+                includingPropertiesForKeys: [.fileSizeKey, .isRegularFileKey, .contentModificationDateKey, .creationDateKey, .canonicalPathKey],
                 options: [.skipsHiddenFiles, .skipsPackageDescendants]
             ) else { continue }
             for case let url as URL in enumerator {
@@ -39,16 +42,22 @@ enum FileSource {
                 guard imageExtensions.contains(url.pathExtension.lowercased()) else { continue }
                 let r = try? url.resourceValues(forKeys: [
                     .fileSizeKey, .isRegularFileKey, .contentModificationDateKey, .creationDateKey,
+                    .canonicalPathKey,
                 ])
                 guard r?.isRegularFile == true,
                       let size = r?.fileSize,
-                      let mdate = r?.contentModificationDate else { continue }
+                      let mdate = r?.contentModificationDate,
+                      seen.insert(r?.canonicalPath ?? url.path).inserted else { continue }
+                // Some network and memory-card formats report 1970 or earlier for "no
+                // creation date", which would make that copy the oldest every time.
+                let created = [r?.creationDate, mdate]
+                    .compactMap { $0?.timeIntervalSince1970 }.first { $0 > 0 }
                 items.append(ScanItem(
                     id: url.path,
                     source: .file(url),
                     name: url.lastPathComponent,
                     mtime: mdate.timeIntervalSince1970,
-                    creationDate: (r?.creationDate ?? mdate).timeIntervalSince1970,
+                    creationDate: created ?? ScanItem.unknownDate,
                     byteSize: Int64(size),
                     pixelWidth: 0,
                     pixelHeight: 0,
@@ -57,6 +66,15 @@ enum FileSource {
             }
         }
         return items
+    }
+
+    /// Whether the file is still the one the scan read. Asks the disk rather than the
+    /// URL, which can answer from values it cached during the scan.
+    nonisolated static func isUnchanged(_ item: ScanItem, at url: URL) -> Bool {
+        guard let now = try? FileManager.default.attributesOfItem(atPath: url.path),
+              let size = now[.size] as? Int64,
+              let modified = now[.modificationDate] as? Date else { return false }
+        return size == item.byteSize && abs(modified.timeIntervalSince1970 - item.mtime) < 0.001
     }
 
     /// Streamed in chunks so a large original never sits in memory whole.

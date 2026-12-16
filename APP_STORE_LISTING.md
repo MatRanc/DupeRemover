@@ -62,7 +62,7 @@ Similar, Apple's on-device Vision framework compares what photos look like, not 
 A similarity slider sets how alike two photos have to look before they're grouped. 80% works well for most libraries.
 
 SAFE CLEANUP
-"Select all but first" keeps one photo per group and selects the rest. Nothing is permanently deleted: files go to the Trash, and library photos go to Recently Deleted, where they stay for about 30 days.
+"Select all extras" keeps the oldest, newest, largest, or smallest photo in each group and selects the rest. Nothing is permanently deleted: files go to the Trash, and library photos go to Recently Deleted, where they stay for about 30 days.
 
 SEE WHY TWO PHOTOS MATCHED
 Tap a result for its dimensions, file size, and created/modified dates down to the second, plus which shared album an iCloud photo came from. Photos whose originals live only in iCloud are recognized as that, not reported as errors.
@@ -224,7 +224,7 @@ What each shot should show (same story on all three platforms):
 1. **Start screen**, the Photos Library / Local Folder segmented picker, the Identical and Similar toggles, and the similarity slider at 80%.
 2. **Album picker**, the sheet listing albums, showing a scan scoped to one album.
 3. **Scan in progress**, the step line ("Step 2 of 4 · …"), the progress bar, and the "about … left" estimate.
-4. **Results**, duplicate groups with thumbnails and the group header, with "Select all but first" visible.
+4. **Results**, duplicate groups with thumbnails and the group header, with "Select all extras" visible.
 5. **After deleting**, the status line stating the items are recoverable from the Trash or Recently Deleted.
 6. **Mac only, optional**, a folder scan's results, where each row shows its path, file size, and the button that reveals it in Finder.
 

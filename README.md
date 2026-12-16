@@ -33,7 +33,7 @@ One app, one codebase, both platforms. Everything runs locally on your device. N
 - **Photo info panel**, dimensions, file size, and created/modified dates (to the second) for any result, plus which shared album an iCloud photo came from.
 - **Honest about iCloud-only photos**, normal scans stay 100% offline using local previews, show how many photos are in iCloud only (`X of Y`), and offer an opt-in confirmation to ask Apple Photos to fetch missing previews when needed.
 - **Smart caching**, hashes and feature prints are cached on disk so repeat scans are fast. The cache is an append-only log: it survives being killed mid-scan and doesn't blow up memory on large libraries. Caches written by the older macOS or iOS apps are migrated automatically.
-- **One-click cleanup**, "Select all but first" picks one keeper per group; the rest go on the next click.
+- **One-click cleanup**, "Select all extras" keeps the oldest, newest, largest, or smallest photo and selects the rest, in every group at once. Each group has its own "Select extras" too.
 - **Nothing is permanently deleted**, local files go to the Trash, Photos assets go to Recently Deleted.
 - **Private by design**, fully on-device, no network entitlements, no analytics.
 
