@@ -5,6 +5,11 @@ import UniformTypeIdentifiers
 struct ContentView: View {
     @StateObject private var vm = ScanViewModel()
     @State private var showingMatchInfo = false
+    #if os(macOS)
+    @AppStorage("hasSeenIntro") private var hasSeenIntro = false
+    @State private var showingIntro = false
+    @State private var hoverPreview = HoverPreview()
+    #endif
     /// Once the user explicitly picks Exact only / Exact + Similar, stop applying
     /// per-source defaults when they switch between Photos Library and Local Folder.
     @State private var userTouchedMatchMode = false
@@ -117,7 +122,9 @@ struct ContentView: View {
         .task {
             applyDefaultMatchMode(for: vm.scanSource)
             vm.refreshAuthStatus()
+            if !hasSeenIntro { showingIntro = true }
         }
+        .sheet(isPresented: $showingIntro, onDismiss: { hasSeenIntro = true }) { IntroSheet() }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
             Task { @MainActor in vm.refreshAuthStatus() }
         }
@@ -263,8 +270,10 @@ struct ContentView: View {
                 Task { await vm.clearCache() }
             }
             .disabled(vm.cacheEntries == 0)
-            #if os(iOS)
             Divider()
+            #if os(macOS)
+            Button("Quick tour") { showingIntro = true }
+            #else
             Button("How matching works") { showingMatchInfo = true }
             Button("About") { showingAbout = true }
             #endif
@@ -368,7 +377,6 @@ struct ContentView: View {
                 ForEach(vm.groups) { group in
                     Section {
                         ForEach(group.items) { item in
-                            let isFirst = item.id == group.items.first?.id
                             let isLast = item.id == group.items.last?.id
                             itemRow(item, in: group)
                                 .overlay(alignment: .bottom) {
@@ -378,8 +386,6 @@ struct ContentView: View {
                                             .padding(.trailing, 16)
                                     }
                                 }
-                                .padding(.top, isFirst ? 4 : 0)
-                                .padding(.bottom, isLast ? 4 : 0)
                         }
                     } header: {
                         groupHeader(for: group)
@@ -396,6 +402,13 @@ struct ContentView: View {
             }
         }
         .background(Color(nsColor: .textBackgroundColor))
+        .coordinateSpace(.named(HoverPreview.space))
+        .overlay { HoverPreviewOverlay(preview: hoverPreview) }
+        .environment(hoverPreview)
+        // Not the start and end notifications: some wheel mice never send those.
+        .onReceive(NotificationCenter.default.publisher(for: NSScrollView.didLiveScrollNotification)) { _ in
+            hoverPreview.scrolled()
+        }
     }
     #else
     private var groupList: some View {
@@ -426,7 +439,9 @@ struct ContentView: View {
             isSelected: vm.selected.contains(item.id),
             shortFolder: group.shortFolder(of: item),
             isOnlyKept: vm.isOnlyKept(item.id, in: group),
-            onKeepOnly: { vm.keepOnly(item.id, in: group) }
+            onKeepOnly: { vm.keepOnly(item.id, in: group) },
+            extraTop: item.id == group.items.first?.id ? 4 : 0,
+            extraBottom: item.id == group.items.last?.id ? 4 : 0
         ) { vm.toggle(item.id) }
     }
 
@@ -773,56 +788,83 @@ extension ContentView {
         .safeAreaInset(edge: .bottom) { bottomBar }
     }
 
+    private var scopeButton: some View {
+        Button {
+            showingAlbumPicker = true
+        } label: {
+            Label(vm.scopeTitle, systemImage: "photo.stack")
+                .lineLimit(1)
+        }
+        .buttonStyle(.bordered)
+        .disabled(vm.isScanning || !vm.hasFullOrLimitedAccess)
+        .transition(.opacity.combined(with: .scale(scale: 0.94)))
+    }
+
+    private var matchModeMenu: some View {
+        Menu {
+            Picker("Match mode", selection: matchModeBinding) {
+                Text("Exact only").tag(false)
+                Text("Exact + Similar").tag(true)
+            }
+        } label: {
+            HStack(spacing: 4) {
+                Text(vm.matchSimilar ? "Exact + Similar" : "Exact only")
+                    .lineLimit(1)
+                Image(systemName: "chevron.up.chevron.down")
+                    .font(.caption2)
+            }
+        }
+        .buttonStyle(.bordered)
+        .disabled(vm.isScanning)
+    }
+
+    private var matchInfoButton: some View {
+        Button {
+            showingMatchInfo = true
+        } label: {
+            Image(systemName: "info.circle")
+        }
+        .buttonStyle(.borderless)
+        .accessibilityLabel("How matching works")
+    }
+
+    private func scanButton(fillsWidth: Bool) -> some View {
+        Button(action: startScan) {
+            Label(vm.scanSource == .folder ? "Choose…" : "Scan",
+                  systemImage: vm.scanSource == .folder ? "folder" : "sparkle.magnifyingglass")
+                .contentTransition(.opacity)
+                .frame(maxWidth: fillsWidth ? .infinity : nil)
+        }
+        .buttonStyle(.borderedProminent)
+        .disabled(vm.isScanning
+                  || (vm.scanSource == .photosLibrary && !vm.hasFullOrLimitedAccess))
+    }
+
     private var controls: some View {
         VStack(spacing: 10) {
             sourcePicker
 
-            HStack(spacing: 8) {
-                if vm.scanSource == .photosLibrary {
-                    Button {
-                        showingAlbumPicker = true
-                    } label: {
-                        Label(vm.scopeTitle, systemImage: "photo.stack")
-                            .lineLimit(1)
-                    }
-                    .buttonStyle(.bordered)
-                    .disabled(vm.isScanning || !vm.hasFullOrLimitedAccess)
-                    .transition(.opacity.combined(with: .scale(scale: 0.94)))
+            // One row where the labels fit, two where they'd be cut short: most iPhones
+            // can't hold them all beside Scan.
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 8) {
+                    if vm.scanSource == .photosLibrary { scopeButton }
+                    matchModeMenu
+                    matchInfoButton
+                    Spacer(minLength: 4)
+                    scanButton(fillsWidth: false)
                 }
-
-                Menu {
-                    Picker("Match mode", selection: matchModeBinding) {
-                        Text("Exact only").tag(false)
-                        Text("Exact + Similar").tag(true)
+                VStack(spacing: 10) {
+                    HStack(spacing: 8) {
+                        if vm.scanSource == .photosLibrary { scopeButton }
+                        Spacer(minLength: 0)
+                        matchModeMenu
                     }
-                } label: {
-                    HStack(spacing: 4) {
-                        Text(vm.matchSimilar ? "Exact + Similar" : "Exact only")
-                            .lineLimit(1)
-                        Image(systemName: "chevron.up.chevron.down")
-                            .font(.caption2)
+                    HStack(spacing: 8) {
+                        scanButton(fillsWidth: true)
+                        matchInfoButton
                     }
                 }
-                .buttonStyle(.bordered)
-                .disabled(vm.isScanning)
-
-                Button {
-                    showingMatchInfo = true
-                } label: {
-                    Image(systemName: "info.circle")
-                }
-                .buttonStyle(.borderless)
-
-                Spacer(minLength: 4)
-
-                Button(action: startScan) {
-                    Label(vm.scanSource == .folder ? "Choose…" : "Scan",
-                          systemImage: vm.scanSource == .folder ? "folder" : "sparkle.magnifyingglass")
-                        .contentTransition(.opacity)
-                }
-                .buttonStyle(.borderedProminent)
-                .disabled(vm.isScanning
-                          || (vm.scanSource == .photosLibrary && !vm.hasFullOrLimitedAccess))
             }
             .animation(.snappy(duration: 0.22), value: vm.scanSource)
 
@@ -839,7 +881,8 @@ extension ContentView {
                         .font(.callout)
                     Text("\(Int(similarity.wrappedValue.rounded()))%")
                         .monospacedDigit()
-                        .frame(width: 36, alignment: .trailing)
+                        .fixedSize()
+                        .frame(minWidth: 36, alignment: .trailing)
                         .foregroundStyle(.tertiary)
                         .font(.caption)
                 }

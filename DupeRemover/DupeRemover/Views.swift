@@ -37,12 +37,14 @@ struct ItemRow: View {
     /// Already the only photo its group keeps.
     let isOnlyKept: Bool
     let onKeepOnly: () -> Void
+    /// More space above a group's first row and below its last, inside the highlight.
+    var extraTop: CGFloat = 0
+    var extraBottom: CGFloat = 0
     let onToggle: () -> Void
-    #if os(iOS)
     @State private var showingInfo = false
-    #else
-    @State private var showingPreview = false
+    #if os(macOS)
     @State private var isHovering = false
+    @Environment(HoverPreview.self) private var hoverPreview
     #endif
 
     var body: some View {
@@ -55,9 +57,25 @@ struct ItemRow: View {
                 .frame(width: 56, height: 56)
                 .background(Color.secondary.opacity(0.15))
                 .clipShape(RoundedRectangle(cornerRadius: 6))
+                #if os(macOS)
+                .overlay {
+                    GeometryReader { geo in
+                        Color.clear
+                            .contentShape(Rectangle())
+                            .onHover { inside in
+                                if inside {
+                                    hoverPreview.enter(item) { geo.frame(in: .named(HoverPreview.space)) }
+                                } else {
+                                    hoverPreview.leave(item)
+                                }
+                            }
+                    }
+                }
+                .onDisappear { hoverPreview.leave(item) }
+                #endif
 
             VStack(alignment: .leading, spacing: 2) {
-                Text(item.name)
+                Text(item.displayName)
                     .font(.body)
                     .lineLimit(1)
                     .truncationMode(.middle)
@@ -81,30 +99,18 @@ struct ItemRow: View {
                     .help("Select every other photo in this group")
             }
             Button {
-                showingPreview.toggle()
+                showingInfo.toggle()
             } label: {
-                Image(systemName: "plus.magnifyingglass")
+                Image(systemName: "info.circle")
                     .frame(width: 16)
             }
             .buttonStyle(.borderless)
-            .help("Preview photo")
-            .popover(isPresented: $showingPreview, arrowEdge: .trailing) {
-                VStack(spacing: 8) {
-                    ItemPreview(item: item, maxDim: 420)
-                        .clipShape(RoundedRectangle(cornerRadius: 8))
-                    Text(item.name)
-                        .font(.callout.weight(.medium))
-                        .lineLimit(1)
-                        .truncationMode(.middle)
-                    Text(Self.subtitle(for: item))
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
-                .padding(12)
-            }
+            .help("Show info")
+            .accessibilityLabel("Show info")
+            .popover(isPresented: $showingInfo, arrowEdge: .trailing) { ItemInfoPanel(item: item) }
             if let url = item.localURL {
                 Button {
-                    NSWorkspace.shared.activateFileViewerSelecting([url])
+                    NSWorkspace.shared.activateFileViewerSelecting([url, item.raw?.url].compactMap { $0 })
                 } label: {
                     Image(systemName: "folder")
                         .frame(width: 16)
@@ -122,7 +128,8 @@ struct ItemRow: View {
         }
         #if os(macOS)
         .padding(.horizontal, 16)
-        .padding(.vertical, 4)
+        .padding(.top, 4 + extraTop)
+        .padding(.bottom, 4 + extraBottom)
         .background(Color.primary.opacity(isHovering ? 0.03 : 0))
         #endif
         .contentShape(Rectangle())
@@ -139,7 +146,7 @@ struct ItemRow: View {
             }
             .tint(.blue)
         }
-        .sheet(isPresented: $showingInfo) { ItemInfoSheet(item: item) }
+        .sheet(isPresented: $showingInfo) { ItemInfoPanel(item: item) }
         .contextMenu {
             selectionActions
         } preview: {
@@ -147,7 +154,11 @@ struct ItemRow: View {
         }
         #else
         .onHover { isHovering = $0 }
-        .contextMenu { selectionActions }
+        .contextMenu {
+            selectionActions
+            Divider()
+            Button { showingInfo = true } label: { Label("Show Info", systemImage: "info.circle") }
+        }
         #endif
     }
 
@@ -287,7 +298,26 @@ struct ItemPreview: View {
     let item: ScanItem
     var maxDim: CGFloat = 320
     var maxPixel: CGFloat = 1200
+    /// Set while zoomed in: swaps in a version sharp enough to judge focus by, in
+    /// place, and goes back to the small one afterwards. Full-size photos run to
+    /// 100 MB each once decoded, so they're only held while someone is looking.
+    var wantsFullDetail = false
     @State private var image: PlatformImage?
+    @State private var loadedID: String?
+    @State private var loadedPixel: CGFloat = 0
+    /// The last photo's shape, so a card that changes photos doesn't jump in between.
+    @State private var lastSize = CGSize(width: 1, height: 1)
+
+    #if os(macOS)
+    private static let fullDetailPixel: CGFloat = 6000
+    #else
+    private static let fullDetailPixel: CGFloat = 4096
+    #endif
+
+    private struct Request: Equatable {
+        let id: String
+        let wantsFullDetail: Bool
+    }
 
     // Cap the longest edge; height/width follow the photo's real aspect ratio so
     // the preview isn't letterboxed. Files report no dimensions, so they land on
@@ -302,8 +332,8 @@ struct ItemPreview: View {
             w = image.size.width
             h = image.size.height
         } else {
-            w = 1
-            h = 1
+            w = lastSize.width
+            h = lastSize.height
         }
         return w >= h
             ? CGSize(width: maxDim, height: maxDim * h / w)
@@ -312,7 +342,7 @@ struct ItemPreview: View {
 
     var body: some View {
         Group {
-            if let image {
+            if let image, loadedID == item.id {
                 Image(platform: image)
                     .resizable()
                     .scaledToFit()
@@ -322,21 +352,221 @@ struct ItemPreview: View {
             }
         }
         .frame(width: previewSize.width, height: previewSize.height)
-        .task(id: item.id) {
-            // Drop any image from a previously shown item so we never display the
-            // wrong photo; the low-res delivery fills in almost immediately.
+        .task(id: Request(id: item.id, wantsFullDetail: wantsFullDetail)) { await load() }
+        .onDisappear {
+            guard loadedPixel > maxPixel else { return }
             image = nil
+            loadedPixel = 0
+        }
+    }
+
+    /// Small first, then bigger. Each version replaces the last without a gap, so the
+    /// photo sharpens where it is.
+    private func load() async {
+        if loadedID != item.id {
+            // Never show one photo under another's name.
+            if let image { lastSize = image.size }
+            image = nil
+            loadedPixel = 0
+            loadedID = item.id
+        }
+        if !wantsFullDetail, loadedPixel > maxPixel { loadedPixel = 0 }     // back to the small one
+        var sizes: [CGFloat] = image == nil ? [min(512, maxPixel), maxPixel] : [maxPixel]
+        if wantsFullDetail { sizes.append(Self.fullDetailPixel) }
+
+        for size in sizes where size > loadedPixel {
             switch item.source {
-            case .asset(let id):
-                for await stage in PhotoLibrary.previewImages(forAssetID: id, maxPixel: maxPixel) {
-                    image = stage
-                }
             case .file(let url):
-                image = await FileSource.thumbnail(at: url, pointSize: maxPixel / 2, scale: 2)
+                let next = await FileSource.thumbnail(at: url, pointSize: size / 2, scale: 2)
+                guard !Task.isCancelled else { return }
+                guard let next else { continue }
+                image = next
+            case .asset(let id):
+                // Photos sends quick versions first. Only useful while they beat what's on
+                // screen, or they'd blur what's already sharp. Offline, the full version
+                // may never arrive, and the best of these is all there is.
+                var final: PlatformImage?
+                for await stage in PhotoLibrary.previewImages(forAssetID: id, maxPixel: size) {
+                    guard !Task.isCancelled else { return }
+                    if stage.image.size.width > (image?.size.width ?? 0) { image = stage.image }
+                    if stage.isFinal { final = stage.image }
+                }
+                guard !Task.isCancelled else { return }
+                guard let final else { continue }
+                image = final
             }
+            loadedPixel = size
         }
     }
 }
+
+// MARK: - Hover preview (Mac)
+
+#if os(macOS)
+/// Rest the pointer on a thumbnail and its photo opens beside it; move to another and
+/// it switches at once. One for the whole list, so two can never be open together.
+@Observable
+final class HoverPreview {
+    static let space = "results"
+
+    struct Shown: Equatable {
+        let item: ScanItem
+        let frame: CGRect      // the thumbnail's, in `space`
+    }
+
+    private(set) var shown: Shown?
+    @ObservationIgnored private var pending: Task<Void, Never>?
+    /// What the pointer is on, shown or not.
+    @ObservationIgnored private var hovered: (item: ScanItem, frame: () -> CGRect)?
+    private let delay: Duration
+    private let grace: Duration
+
+    /// `grace` covers the gap between two thumbnails.
+    init(delay: Duration = .milliseconds(600), grace: Duration = .milliseconds(200)) {
+        self.delay = delay
+        self.grace = grace
+    }
+
+    /// `frame` is read when the photo is shown, as the row may have scrolled by then.
+    func enter(_ item: ScanItem, frame: @escaping () -> CGRect) {
+        pending?.cancel()
+        hovered = (item, frame)
+        if shown != nil { showHovered() } else { schedule(after: delay) { $0.showHovered() } }
+    }
+
+    private func showHovered() {
+        shown = hovered.map { Shown(item: $0.item, frame: $0.frame()) }
+    }
+
+    func leave(_ item: ScanItem) {
+        // The next thumbnail can report "entered" before this one reports "left".
+        guard hovered?.item.id == item.id else { return }
+        hovered = nil
+        pending?.cancel()
+        if shown != nil { schedule(after: grace) { $0.shown = nil } }
+    }
+
+    /// Rows move under a still pointer while scrolling; that isn't hovering. Called for
+    /// every step of a scroll, so the wait starts over once the list stands still.
+    func scrolled() {
+        pending?.cancel()
+        if shown != nil { shown = nil }
+        if hovered != nil { schedule(after: delay) { $0.showHovered() } }
+    }
+
+    private func schedule(after delay: Duration, _ change: @escaping (HoverPreview) -> Void) {
+        pending = Task { [weak self] in
+            try? await Task.sleep(for: delay)
+            guard !Task.isCancelled, let self else { return }
+            change(self)
+        }
+    }
+}
+
+/// The photo and its name.
+private struct PreviewCard: View {
+    let item: ScanItem
+    let maxDim: CGFloat
+
+    var body: some View {
+        VStack(spacing: 8) {
+            ItemPreview(item: item, maxDim: maxDim)
+                .clipShape(RoundedRectangle(cornerRadius: 8))
+            Text(item.displayName)
+                .font(.callout.weight(.medium))
+                .lineLimit(1)
+                .truncationMode(.middle)
+                .frame(maxWidth: maxDim)
+        }
+        .padding(12)
+    }
+}
+
+/// A popover's outline, with its arrow on the left edge pointing at `arrowY`. The arrow
+/// sits outside the frame, so it doesn't push the content over.
+private struct PopoverBubble: Shape {
+    static let arrow = CGSize(width: 11, height: 30)
+    static let cornerRadius: CGFloat = 16
+    /// How close to the top or bottom edge the arrow can point.
+    static let reach = cornerRadius + arrow.height / 2
+    var arrowY: CGFloat
+    var animatableData: CGFloat {
+        get { arrowY }
+        set { arrowY = newValue }
+    }
+
+    func path(in rect: CGRect) -> Path {
+        let half = Self.arrow.height / 2
+        let body = Path(roundedRect: rect, cornerRadius: Self.cornerRadius, style: .continuous)
+        guard rect.height > 2 * Self.reach else { return body }
+        let y = min(max(arrowY, rect.minY + Self.reach), rect.maxY - Self.reach)
+        let tip = rect.minX - Self.arrow.width
+        var arrow = Path()
+        arrow.move(to: CGPoint(x: rect.minX + 1, y: y - half))
+        arrow.addLine(to: CGPoint(x: rect.minX, y: y - half))
+        arrow.addCurve(to: CGPoint(x: tip, y: y),
+                       control1: CGPoint(x: rect.minX, y: y - half * 0.45),
+                       control2: CGPoint(x: tip, y: y - half * 0.35))
+        arrow.addCurve(to: CGPoint(x: rect.minX, y: y + half),
+                       control1: CGPoint(x: tip, y: y + half * 0.35),
+                       control2: CGPoint(x: rect.minX, y: y + half * 0.45))
+        arrow.addLine(to: CGPoint(x: rect.minX + 1, y: y + half))
+        arrow.closeSubpath()
+        return body.union(arrow)
+    }
+}
+
+/// Draws the photo over the list. Looks like a popover but isn't one: those animate between rows and
+/// swallow the click that should select one.
+struct HoverPreviewOverlay: View {
+    let preview: HoverPreview
+    @State private var cardHeight: CGFloat = 0
+    @State private var top: CGFloat = 0
+    /// Set once the pointer has moved from one thumbnail to another.
+    @State private var staysPut = false
+
+    /// Opens centred on its thumbnail. After that the card stays where it is and only
+    /// the arrow moves, until the arrow can't reach; then it moves just far enough.
+    static func top(from current: CGFloat?, pointingAt y: CGFloat, height: CGFloat, within available: CGFloat) -> CGFloat {
+        let reach = PopoverBubble.reach
+        var top = current ?? y - height / 2
+        top = max(y - max(height - reach, reach), min(top, y - reach))
+        return max(8, min(top, available - height - 8))
+    }
+
+    var body: some View {
+        GeometryReader { geo in
+            if let shown = preview.shown {
+                let side = max(160, min(420, geo.size.height - 70, geo.size.width - shown.frame.maxX - 48))
+                let bubble = PopoverBubble(arrowY: shown.frame.midY - top)
+                PreviewCard(item: shown.item, maxDim: side)
+                .background {
+                    bubble.fill(Color(nsColor: .textBackgroundColor))
+                        .shadow(color: .black.opacity(0.25), radius: 16, y: 6)
+                }
+                .overlay { bubble.stroke(.primary.opacity(0.2)) }
+                .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { cardHeight = $0 }
+                .animation(staysPut ? .snappy(duration: 0.18) : nil, value: shown.frame.midY - top)
+                .offset(x: shown.frame.maxX + PopoverBubble.arrow.width + 3, y: top)
+                .animation(staysPut ? .snappy(duration: 0.18) : nil, value: top)
+                .onChange(of: cardHeight) { place(shown, in: geo.size.height) }
+                .onChange(of: shown, initial: true) { old, new in
+                    staysPut = old != new
+                    place(new, in: geo.size.height)
+                }
+                .transition(.opacity)
+            }
+        }
+        .animation(.easeOut(duration: 0.12), value: preview.shown == nil)
+        .allowsHitTesting(false)
+        .accessibilityHidden(true)
+    }
+
+    private func place(_ shown: HoverPreview.Shown, in available: CGFloat) {
+        top = Self.top(from: staysPut ? top : nil, pointingAt: shown.frame.midY, height: cardHeight, within: available)
+    }
+}
+#endif
 
 // MARK: - Side-by-side / paged group comparison with synchronized zoom & pan
 
@@ -407,7 +637,7 @@ struct GroupCompareSheet: View {
                         let maxW = max(240, geo.size.width - 32)
                         let maxH = max(180, (geo.size.height - 170) / 2)
                         ScrollView(.vertical) {
-                            VStack(spacing: 18) {
+                            LazyVStack(spacing: 18) {     // only photos in view load full detail
                                 ForEach(Array(group.items.enumerated()), id: \.element.id) { index, item in
                                     compareCard(item: item, index: index, maxWidth: maxW, maxHeight: maxH)
                                 }
@@ -424,7 +654,7 @@ struct GroupCompareSheet: View {
                             : max(320, (geo.size.width - 80) / 2.2)
                         let maxH = max(240, geo.size.height - 130)
                         ScrollView(.horizontal) {
-                            HStack(alignment: .center, spacing: 20) {
+                            LazyHStack(alignment: .center, spacing: 20) {     // as above
                                 ForEach(Array(group.items.enumerated()), id: \.element.id) { index, item in
                                     compareCard(item: item, index: index, maxWidth: maxW, maxHeight: maxH)
                                 }
@@ -513,7 +743,7 @@ struct GroupCompareSheet: View {
             maxDim: fittedDim
         )
         return VStack(spacing: 10) {
-            ItemPreview(item: item, maxDim: fittedDim, maxPixel: 2048)
+            ItemPreview(item: item, maxDim: fittedDim, maxPixel: 2048, wantsFullDetail: effectiveZoom > 1.2)
                 .scaleEffect(effectiveZoom)
                 .offset(currentPan)
                 .clipShape(RoundedRectangle(cornerRadius: 8))
@@ -560,7 +790,7 @@ struct GroupCompareSheet: View {
                 )
 
             VStack(spacing: 2) {
-                Text(isCompact ? "\(index + 1) of \(group.items.count) · \(item.name)" : item.name)
+                Text(isCompact ? "\(index + 1) of \(group.items.count) · \(item.displayName)" : item.displayName)
                     .font(.callout.weight(.medium))
                     .lineLimit(1)
                     .truncationMode(.middle)
@@ -598,80 +828,121 @@ struct GroupCompareSheet: View {
 
 // MARK: - Where a photo lives
 
-#if os(iOS)
-/// Swiped up from a result row. Answers the one thing the thumbnail can't: which
-/// library or folder this particular copy came from.
-struct ItemInfoSheet: View {
+/// Answers the one thing the thumbnail can't: which library or folder this particular
+/// copy came from. A sheet on iOS, swiped from a row; a popover on the Mac.
+struct ItemInfoPanel: View {
     let item: ScanItem
     @Environment(\.dismiss) private var dismiss
     @State private var placement: AssetPlacement?
     @State private var isLoading = true
+    @State private var fileDimensions: CGSize?
 
     var body: some View {
+        content
+            .task {
+                guard case .asset(let id) = item.source else {
+                    if let url = item.localURL {
+                        fileDimensions = await Task.detached(priority: .userInitiated) {
+                            FileSource.dimensions(of: url)
+                        }.value
+                    }
+                    isLoading = false
+                    return
+                }
+                placement = await Task.detached(priority: .userInitiated) {
+                    PhotoLibrary.placement(forAssetID: id)
+                }.value
+                isLoading = false
+            }
+    }
+
+    @ViewBuilder
+    private var content: some View {
+        #if os(macOS)
+        VStack(spacing: 0) {
+            Text(item.displayName)
+                .font(.headline)
+                .lineLimit(1)
+                .truncationMode(.middle)
+                .padding([.horizontal, .top], 16)
+            Form { details }
+                .formStyle(.grouped)
+                .scrollContentBackground(.hidden)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .frame(width: 400)
+        #else
         NavigationStack {
-            List {
-                // Dimensions come free with a library asset; files are never decoded
-                // just to measure, so those rows simply don't appear.
-                if item.pixelWidth > 0 || item.byteSize > 0 {
-                    Section("Size") {
-                        if item.pixelWidth > 0, item.pixelHeight > 0 {
-                            LabeledContent("Dimensions",
-                                           value: "\(item.pixelWidth) × \(item.pixelHeight)")
-                        }
-                        if item.byteSize > 0 {
-                            LabeledContent("File size", value: formatBytes(item.byteSize))
-                        }
+            List { details }
+                .navigationTitle(item.displayName)
+                .inlineNavigationTitle()
+                .toolbar {
+                    ToolbarItem(placement: .confirmationAction) {
+                        Button("Done") { dismiss() }
                     }
                 }
-                Section("Date") {
-                    dateRow("Created", item.creationDate)
-                    dateRow("Modified", item.mtime)
-                }
-                if let url = item.localURL {
-                    Section("Folder") {
-                        Text(url.deletingLastPathComponent().path)
-                            .font(.callout)
-                            .textSelection(.enabled)
-                    }
-                } else if isLoading {
-                    HStack(spacing: 8) {
-                        ProgressView().controlSize(.small)
-                        Text("Looking it up…").foregroundStyle(.secondary)
-                    }
-                } else if let placement {
-                    Section("Library") {
-                        Text(placement.source)
-                    }
-                    Section("Albums") {
-                        if placement.albums.isEmpty {
-                            Text("Not in any album").foregroundStyle(.secondary)
-                        } else {
-                            ForEach(placement.albums, id: \.self) { Text($0) }
-                        }
-                    }
-                } else {
-                    Text("This photo is no longer in the library.")
-                        .foregroundStyle(.secondary)
-                }
-            }
-            .navigationTitle(item.name)
-            .inlineNavigationTitle()
-            .toolbar {
-                ToolbarItem(placement: .confirmationAction) {
-                    Button("Done") { dismiss() }
-                }
-            }
         }
         // Opens half-height; drag the grabber up for the full screen when a photo
         // sits in more albums than the medium detent can show.
         .presentationDetents([.medium, .large])
         .presentationDragIndicator(.visible)
-        .task {
-            guard case .asset(let id) = item.source else { isLoading = false; return }
-            placement = await Task.detached(priority: .userInitiated) {
-                PhotoLibrary.placement(forAssetID: id)
-            }.value
-            isLoading = false
+        #endif
+    }
+
+    @ViewBuilder
+    private var details: some View {
+        let size = item.pixelWidth > 0
+            ? CGSize(width: item.pixelWidth, height: item.pixelHeight) : fileDimensions
+        // Always the full-size original's, never a preview's. A file's take a moment to
+        // read, so the row is there from the start and the panel doesn't jump.
+        if size != nil || item.localURL != nil || item.byteSize > 0 {
+            Section("Size") {
+                if size != nil || item.localURL != nil {
+                    LabeledContent("Dimensions", value: size.map { "\(Int($0.width)) × \(Int($0.height))" }
+                        ?? (isLoading ? " " : "Unknown"))
+                }
+                if item.byteSize > 0 {
+                    LabeledContent("File size", value: formatBytes(item.byteSize))
+                    if let raw = item.raw {
+                        LabeledContent("RAW file", value: "\(raw.url.lastPathComponent), \(formatBytes(raw.byteSize))")
+                    }
+                }
+            }
+        }
+        Section("Date") {
+            dateRow("Created", item.creationDate)
+            dateRow("Modified", item.mtime)
+        }
+        if let url = item.localURL {
+            Section("Folder") {
+                Text(url.deletingLastPathComponent().path)
+                    .font(.callout)
+                    .textSelection(.enabled)
+            }
+        } else if isLoading {
+            HStack(spacing: 8) {
+                ProgressView().controlSize(.small)
+                Text("Looking it up…").foregroundStyle(.secondary)
+            }
+        } else if let placement {
+            Section("Library") {
+                Text(placement.source)
+            }
+            Section("Albums") {
+                if placement.albums.isEmpty {
+                    Text("Not in any album").foregroundStyle(.secondary)
+                } else {
+                    #if os(macOS)
+                    // One row: the popover doesn't scroll, and a photo can be in dozens.
+                    Text(placement.albums.joined(separator: ", "))
+                    #else
+                    ForEach(placement.albums, id: \.self) { Text($0) }
+                    #endif
+                }
+            }
+        } else {
+            Text("This photo is no longer in the library.")
+                .foregroundStyle(.secondary)
         }
     }
 
@@ -689,7 +960,6 @@ struct ItemInfoSheet: View {
         }
     }
 }
-#endif
 
 // MARK: - Permission gate
 
@@ -1135,6 +1405,10 @@ struct MatchInfoContent: View {
             section(
                 "Exact only",
                 "Compares photos byte-for-byte. Catches exact duplicates: the same photo saved twice, imported more than once, or copied between folders. Fast and 100% reliable, but won't catch a photo that's been re-saved, resized, or edited. Even one changed pixel makes it a different file."
+            )
+            section(
+                "RAW + JPEG",
+                "When a folder holds a RAW file and a JPEG or HEIC with the same name, they count as one photo: listed, kept and deleted together. They only match exactly with another pair that has both files. A copy of just one of them isn't an exact duplicate.\n\nSelect extras never gives up a RAW to keep a photo without one. It leaves that group for you to choose. Edits saved in separate files, such as .xmp, aren't compared or moved."
             )
             section(
                 "Exact + Similar",

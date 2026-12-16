@@ -28,6 +28,20 @@ struct SelectionTests {
         return vm
     }
 
+    @Test("no rule gives up a RAW for a photo without one")
+    func rawIsNeverAnExtra() {
+        var original = item("pair.jpg", date: 1, size: 40)
+        original.hasStoredRaw = true
+        let export = item("export.jpg", date: 2, size: 6)
+        for raw in [original, item("alone.CR3", date: 1, size: 40)] {
+            let group = DuplicateGroup(id: "g", items: [raw, export], mode: .similar)
+            #expect(group.keeper(for: .oldest) == raw)
+            #expect(group.keeper(for: .largest) == raw)
+            #expect(group.keeper(for: .newest) == nil)
+            #expect(group.keeper(for: .smallest) == nil)
+        }
+    }
+
     @Test("each rule keeps the right photo; ties keep the oldest; unknown sizes are left alone",
           arguments: [
             (KeepRule.oldest, ["a2", "a3", "a4", "b2", "c2"]),

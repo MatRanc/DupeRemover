@@ -66,6 +66,15 @@ struct PhotoLibraryTests {
         #expect(!PhotoLibrary.isEdited([.photo, .pairedVideo]))
     }
 
+    @Test("a photo's size includes its RAW or video, and is unknown if any part is")
+    func totalSizes() {
+        #expect(PhotoLibrary.totalSize([5, 40]) == 45)
+        #expect(PhotoLibrary.totalSize([5, nil]) == 0)
+        #expect(PhotoLibrary.totalSize([5, 0]) == 0)
+        #expect(PhotoLibrary.isCompanion(.alternatePhoto) && PhotoLibrary.isCompanion(.pairedVideo))
+        #expect(!PhotoLibrary.isCompanion(.photo))
+    }
+
     @Test("the image fetch asks for images, newest first")
     func fetchesImagesNewestFirst() {
         let options = PhotoLibrary.imageFetchOptions()

@@ -438,6 +438,131 @@ struct ScanPipelineTests {
         #expect(vm.deleteErrorTitle == "Skipped 1 Photo")
     }
 
+    #if os(macOS)
+    @Test("a RAW goes to the Trash with its JPEG, and the kept pair stays whole")
+    func rawDelete() async throws {
+        let dir = TestImages.tempDir("rawdelete"), fm = FileManager.default
+        let stamp = UUID().uuidString.prefix(8)
+        let a = TestImages.write(.beach, to: dir, named: "dupetest-\(stamp)-a.jpg")
+        let b = TestImages.copy(a, to: "dupetest-\(stamp)-b.jpg")
+        let raws = [a, b].map { $0.deletingPathExtension().appendingPathExtension("cr3") }
+        for raw in raws { try Data("raw".utf8).write(to: raw) }
+
+        let vm = model()
+        await vm.scanFolders([dir])
+        let items = try #require(vm.groups.first).items
+        #expect(items.count == 2)
+        vm.selectExtras(keeping: .oldest)
+        await vm.deleteSelected()
+
+        let kept = try #require(items[0].localURL), gone = try #require(items[1].localURL)
+        #expect(fm.fileExists(atPath: kept.path))
+        #expect(fm.fileExists(atPath: try #require(items[0].raw).url.path))
+        #expect(!fm.fileExists(atPath: gone.path))
+        #expect(!fm.fileExists(atPath: try #require(items[1].raw).url.path))
+    }
+
+    @Test("pairs whose RAWs differ are not identical, even at the same size")
+    func rawsDiffer() async throws {
+        let dir = TestImages.tempDir("rawsdiffer")
+        let a = TestImages.write(.beach, to: dir, named: "a.jpg")
+        TestImages.copy(a, to: "b.jpg")
+        try Data("raw1".utf8).write(to: dir.appendingPathComponent("a.cr3"))
+        try Data("raw2".utf8).write(to: dir.appendingPathComponent("b.cr3"))
+
+        let vm = model()
+        await vm.scanFolders([dir])
+        #expect(vm.lastScannedCount == 2)
+        #expect(vm.groups.isEmpty)
+    }
+
+    @Test("a RAW stays put when its photo can't be trashed", arguments: [true, false])
+    func rawStaysWithPhoto(photoIsGone: Bool) throws {
+        let dir = TestImages.tempDir("rawstays"), fm = FileManager.default
+        let photo = TestImages.write(.beach, to: dir, named: "dupetest-stays.jpg")
+        let raw = dir.appendingPathComponent("dupetest-stays.cr3")
+        try Data("raw".utf8).write(to: raw)
+        let item = try #require(FileSource.enumerate([dir]).first)
+        #expect(item.raw != nil)
+        if photoIsGone {
+            try fm.removeItem(at: photo)
+        } else {
+            try fm.setAttributes([.immutable: true], ofItemAtPath: photo.path)     // locked in Finder
+        }
+        defer { try? fm.setAttributes([.immutable: false], ofItemAtPath: photo.path) }
+
+        #expect(throws: (any Error).self) { try FileSource.trash(item, at: photo) }
+        #expect(fm.fileExists(atPath: raw.path))
+    }
+
+    @Test("a JPEG with a RAW and the same JPEG without one are not identical")
+    func rawOnOneSide() async throws {
+        let dir = TestImages.tempDir("rawoneside")
+        let a = TestImages.write(.beach, to: dir, named: "a.jpg")
+        TestImages.copy(a, to: "b.jpg")
+        try Data("raw".utf8).write(to: dir.appendingPathComponent("a.cr3"))
+
+        let vm = model()
+        await vm.scanFolders([dir])
+        #expect(vm.lastScannedCount == 2)
+        #expect(vm.groups.isEmpty)
+    }
+
+    @Test("the hover card stays put while its arrow can reach")
+    func hoverCardStaysPut() {
+        func top(_ current: CGFloat?, _ y: CGFloat) -> CGFloat {
+            HoverPreviewOverlay.top(from: current, pointingAt: y, height: 300, within: 1000)
+        }
+        #expect(top(nil, 400) == 250)       // opens centred
+        #expect(top(250, 464) == 250)       // next row: stays
+        #expect(top(250, 336) == 250)
+        #expect(top(250, 560) == 291)       // out of reach: moves just enough
+        #expect(top(250, 270) == 239)
+        #expect(top(nil, 20) == 8)          // never leaves the list
+        #expect(top(nil, 990) == 692)
+    }
+
+    @Test("a hover waits, then switches between thumbnails at once")
+    func hoverPreview() async throws {
+        let dir = TestImages.tempDir("hover")
+        TestImages.copy(TestImages.write(.beach, to: dir, named: "a.png"), to: "b.png")
+        let items = FileSource.enumerate([dir])
+        let hover = HoverPreview(delay: .milliseconds(50), grace: .milliseconds(50))
+
+        // Other suites share the main actor, so wait for the change, not for a time.
+        func until(_ condition: () -> Bool) async throws {
+            for _ in 0..<200 where !condition() { try await Task.sleep(for: .milliseconds(25)) }
+        }
+
+        hover.enter(items[0]) { .zero }
+        #expect(hover.shown == nil)
+        try await until { hover.shown != nil }
+        #expect(hover.shown?.item == items[0])
+
+        hover.enter(items[1]) { .zero }
+        hover.leave(items[0])                       // late, and about the old one
+        #expect(hover.shown?.item == items[1])
+
+        hover.leave(items[1])
+        try await until { hover.shown == nil }
+        #expect(hover.shown == nil)
+
+        hover.enter(items[0]) { .zero }
+        hover.enter(items[1]) { .zero }
+        hover.leave(items[0])                       // late again, before anything opened
+        try await until { hover.shown != nil }
+        #expect(hover.shown?.item == items[1])
+
+        var top: CGFloat = 0
+        hover.enter(items[0]) { CGRect(x: 0, y: top, width: 1, height: 1) }
+        hover.scrolled()
+        #expect(hover.shown == nil)
+        top = 80                                    // where the row is once it stops
+        try await until { hover.shown != nil }
+        #expect(hover.shown?.frame.minY == 80)
+    }
+    #endif
+
     @Test("a Live Photo and a plain still of it are not identical", arguments: [true, false])
     func companions(bothLive: Bool) async {
         let dir = TestImages.tempDir("companion")

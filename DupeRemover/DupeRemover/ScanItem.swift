@@ -9,6 +9,14 @@ nonisolated enum ItemSource: Hashable, Sendable {
     case asset(String)      // PHAsset.localIdentifier
 }
 
+/// The RAW file a camera wrote beside a JPEG or HEIC of the same shot.
+nonisolated struct RawPartner: Hashable, Sendable {
+    let url: URL
+    let byteSize: Int64
+    let mtime: Double
+    let creationDate: Double
+}
+
 // One scannable image, from either source. A cheap Sendable snapshot: enough to
 // group, cache, and display without touching Photos or the disk again.
 nonisolated struct ScanItem: Identifiable, Hashable, Sendable {
@@ -17,7 +25,7 @@ nonisolated struct ScanItem: Identifiable, Hashable, Sendable {
     let name: String
     let mtime: Double       // modification (or creation) date as epoch seconds
     let creationDate: Double    // `unknownDate` when Photos has none
-    let byteSize: Int64     // 0 when unknown (iCloud-only originals)
+    var byteSize: Int64     // 0 when unknown (iCloud-only originals); includes `raw`
     let pixelWidth: Int     // 0 for files — never decoded just to measure
     let pixelHeight: Int
     // Cheap collision key for identical-detection and the cache's change token:
@@ -30,6 +38,25 @@ nonisolated struct ScanItem: Identifiable, Hashable, Sendable {
     // A Live Photo's video or a RAW original stored alongside the image. The bytes we
     // hash don't cover it, so a match without one isn't the same photo.
     var hasCompanion: Bool = false
+    // Set when this file and a RAW are one photo: listed, kept and deleted together.
+    var raw: RawPartner?
+
+    // Photos keeps a RAW original with this one.
+    var hasStoredRaw: Bool = false
+
+    /// "IMG_1.JPG + RAW" when a RAW comes with it.
+    var displayName: String { raw == nil ? name : "\(name) + RAW" }
+
+    /// Whether deleting this deletes a camera original.
+    var includesRaw: Bool {
+        raw != nil || hasStoredRaw || rawExtensions.contains((name as NSString).pathExtension.lowercased())
+    }
+
+    /// What has to match, besides the hashed bytes, for two photos to be identical.
+    var companionKey: String {
+        if let raw { return "+raw\(raw.byteSize)" }
+        return hasCompanion ? "+companion" : ""
+    }
 
     static let unknownDate = Date.distantPast.timeIntervalSince1970
 
@@ -93,7 +120,8 @@ nonisolated extension DuplicateGroup {
     /// The one photo `rule` keeps, or nil when the group can't be judged by it: an
     /// iCloud original with no known size might be the largest or the smallest, a photo
     /// with no date might be the oldest or the newest, and guessing would mark the
-    /// wrong photo for deletion.
+    /// wrong photo for deletion. Nor will a rule give up a RAW for a photo without one:
+    /// an export can be newer or smaller, but it can't replace the original.
     ///
     /// `items` is sorted oldest first and only a strictly better photo replaces the
     /// current pick, so ties keep the oldest.
@@ -113,6 +141,7 @@ nonisolated extension DuplicateGroup {
             }
             if isBetter { best = item }
         }
+        if !best.includesRaw, items.contains(where: \.includesRaw) { return nil }
         return best
     }
 }

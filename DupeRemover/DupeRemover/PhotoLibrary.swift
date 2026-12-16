@@ -131,6 +131,10 @@ enum PhotoLibrary {
          PHAsset.fetchAssets(with: imageFetchOptions(sources: sharedSources)).count)
     }
 
+    nonisolated private static func modified(_ asset: PHAsset) -> Double {
+        (asset.modificationDate ?? asset.creationDate ?? .distantPast).timeIntervalSince1970
+    }
+
     /// All image assets within a scope. Runs off the main actor.
     /// `progress` is called with a 0...1 fraction as enumeration advances — reading
     /// per-asset resources (filename, size) is the slow part for large libraries,
@@ -167,8 +171,7 @@ enum PhotoLibrary {
                 stop.pointee = true
                 return
             }
-            let mtime = (asset.modificationDate ?? asset.creationDate ?? .distantPast)
-                .timeIntervalSince1970
+            let mtime = modified(asset)
             let ctime = asset.creationDate?.timeIntervalSince1970 ?? ScanItem.unknownDate
             let resources = PHAssetResource.assetResources(for: asset)
             let name = resources.first?.originalFilename ?? asset.localIdentifier
@@ -189,7 +192,8 @@ enum PhotoLibrary {
                 token: Int64(asset.pixelWidth) * Int64(asset.pixelHeight)
                     * (isEdited(resources.map(\.type)) ? -1 : 1),
                 isLocal: isLocallyAvailable(resources),
-                hasCompanion: resources.contains { $0.type == .pairedVideo || $0.type == .alternatePhoto }
+                hasCompanion: resources.contains { isCompanion($0.type) },
+                hasStoredRaw: resources.contains { $0.type == .alternatePhoto }
             ))
             if index % step == 0 || index == total - 1 {
                 progress(total > 0 ? Double(index + 1) / Double(total) : 1)
@@ -410,7 +414,20 @@ enum PhotoLibrary {
     /// of the public `PHAssetResource` API, so we read it via KVC; returns 0 when the
     /// key is missing (e.g. iCloud-only originals that report no local size).
     nonisolated private static func fileSize(of resources: [PHAssetResource]) -> Int64 {
-        (primaryImageResource(in: resources)?.value(forKey: "fileSize") as? Int64) ?? 0
+        guard let primary = primaryImageResource(in: resources) else { return 0 }
+        return totalSize(([primary] + resources.filter { isCompanion($0.type) })
+            .map { $0.value(forKey: "fileSize") as? Int64 })
+    }
+
+    /// A Live Photo's video or a RAW stored with the photo: deleted along with it, so it
+    /// counts toward the size, or "Keep largest file" would give up a RAW original.
+    nonisolated static func isCompanion(_ type: PHAssetResourceType) -> Bool {
+        type == .pairedVideo || type == .alternatePhoto
+    }
+
+    /// 0, meaning unknown, unless every part's size is known.
+    nonisolated static func totalSize(_ sizes: [Int64?]) -> Int64 {
+        sizes.allSatisfy { ($0 ?? 0) > 0 } ? sizes.reduce(0) { $0 + ($1 ?? 0) } : 0
     }
 
     /// Whether the original bytes are on this device. Also not public API — same KVC
@@ -477,7 +494,7 @@ enum PhotoLibrary {
     /// means the user sees a blurry placeholder immediately instead of a spinner —
     /// or, worse, the previously shown photo — while the real one loads. Allows
     /// iCloud so the full photo can be shown even if the original isn't local.
-    nonisolated static func previewImages(forAssetID id: String, maxPixel: CGFloat) -> AsyncStream<PlatformImage> {
+    nonisolated static func previewImages(forAssetID id: String, maxPixel: CGFloat) -> AsyncStream<(image: PlatformImage, isFinal: Bool)> {
         AsyncStream { continuation in
             guard let asset = PHAsset.fetchAssets(withLocalIdentifiers: [id], options: nil).firstObject
             else { continuation.finish(); return }
@@ -494,12 +511,12 @@ enum PhotoLibrary {
                 contentMode: .aspectFit,
                 options: options
             ) { image, info in
-                if let image { continuation.yield(image) }
                 // Opportunistic mode calls back at least twice (degraded → full).
                 // Finish once the final image arrives, or on cancel/error.
                 let degraded = (info?[PHImageResultIsDegradedKey] as? Bool) ?? false
                 let cancelled = (info?[PHImageCancelledKey] as? Bool) ?? false
                 let failed = info?[PHImageErrorKey] != nil
+                if let image { continuation.yield((image, !degraded && !cancelled && !failed)) }
                 if !degraded || cancelled || failed {
                     continuation.finish()
                 }
@@ -634,13 +651,13 @@ enum PhotoLibrary {
     /// Moves the given assets to "Recently Deleted". iOS shows its own confirmation
     /// sheet; the user can restore from Recently Deleted for ~30 days.
     /// Which of these are still in the library.
-    static func existing(ids: [String]) -> Set<String> {
+    static func modificationTimes(ids: [String]) -> [String: Double] {
         let options = PHFetchOptions()
         options.includeAssetSourceTypes = allSources
         options.includeHiddenAssets = true
-        var found: Set<String> = []
+        var found: [String: Double] = [:]
         PHAsset.fetchAssets(withLocalIdentifiers: ids, options: options)
-            .enumerateObjects { asset, _, _ in found.insert(asset.localIdentifier) }
+            .enumerateObjects { asset, _, _ in found[asset.localIdentifier] = modified(asset) }
         return found
     }
 
