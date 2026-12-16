@@ -502,12 +502,15 @@ enum PhotoLibrary {
             let options = PHImageRequestOptions()
             options.isNetworkAccessAllowed = true
             options.deliveryMode = .opportunistic   // degraded delivery first, then full
-            options.resizeMode = .fast
+            // Not .fast: that may deliver a 48 MP original whole, and Compare shows several
+            // at once. Never more than the photo has, or .exact would enlarge it.
+            options.resizeMode = .exact
+            let side = min(maxPixel, CGFloat(max(asset.pixelWidth, asset.pixelHeight)))
 
             let manager = PHImageManager.default()
             let requestID = manager.requestImage(
                 for: asset,
-                targetSize: CGSize(width: maxPixel, height: maxPixel),
+                targetSize: CGSize(width: side, height: side),
                 contentMode: .aspectFit,
                 options: options
             ) { image, info in

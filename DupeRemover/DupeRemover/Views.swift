@@ -305,6 +305,7 @@ struct ItemPreview: View {
     @State private var image: PlatformImage?
     @State private var loadedID: String?
     @State private var loadedPixel: CGFloat = 0
+    @State private var isMemoryLow = false
     /// The last photo's shape, so a card that changes photos doesn't jump in between.
     @State private var lastSize = CGSize(width: 1, height: 1)
 
@@ -352,7 +353,12 @@ struct ItemPreview: View {
             }
         }
         .frame(width: previewSize.width, height: previewSize.height)
-        .task(id: Request(id: item.id, wantsFullDetail: wantsFullDetail)) { await load() }
+        .task(id: Request(id: item.id, wantsFullDetail: wantsFullDetail && !isMemoryLow)) { await load() }
+        #if os(iOS)
+        .onReceive(NotificationCenter.default.publisher(for: UIApplication.didReceiveMemoryWarningNotification)) { _ in
+            isMemoryLow = true     // back to the small version, rather than have iOS close the app
+        }
+        #endif
         .onDisappear {
             guard loadedPixel > maxPixel else { return }
             image = nil
@@ -370,6 +376,7 @@ struct ItemPreview: View {
             loadedPixel = 0
             loadedID = item.id
         }
+        let wantsFullDetail = wantsFullDetail && !isMemoryLow
         if !wantsFullDetail, loadedPixel > maxPixel { loadedPixel = 0 }     // back to the small one
         var sizes: [CGFloat] = image == nil ? [min(512, maxPixel), maxPixel] : [maxPixel]
         if wantsFullDetail { sizes.append(Self.fullDetailPixel) }

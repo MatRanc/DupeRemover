@@ -5,9 +5,9 @@ import UniformTypeIdentifiers
 struct ContentView: View {
     @StateObject private var vm = ScanViewModel()
     @State private var showingMatchInfo = false
-    #if os(macOS)
     @AppStorage("hasSeenIntro") private var hasSeenIntro = false
     @State private var showingIntro = false
+    #if os(macOS)
     @State private var hoverPreview = HoverPreview()
     #endif
     /// Once the user explicitly picks Exact only / Exact + Similar, stop applying
@@ -54,12 +54,14 @@ struct ContentView: View {
         .task {
             applyDefaultMatchMode(for: vm.scanSource)
             vm.refreshAuthStatus()
+            if !hasSeenIntro { showingIntro = true }
         }
         .onChange(of: scenePhase) { _, phase in
             if phase == .active {
                 Task { @MainActor in vm.refreshAuthStatus() }
             }
         }
+        .sheet(isPresented: $showingIntro, onDismiss: { hasSeenIntro = true }) { IntroSheet() }
         .sheet(isPresented: $showingMatchInfo) { MatchInfoSheet() }
         .sheet(isPresented: $showingAbout) { AboutSheet() }
         .sheet(isPresented: $showingAlbumPicker) { albumPicker }
@@ -271,9 +273,8 @@ struct ContentView: View {
             }
             .disabled(vm.cacheEntries == 0)
             Divider()
-            #if os(macOS)
             Button("Quick tour") { showingIntro = true }
-            #else
+            #if os(iOS)
             Button("How matching works") { showingMatchInfo = true }
             Button("About") { showingAbout = true }
             #endif
